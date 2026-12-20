@@ -16,9 +16,9 @@ status: accepted
 | 槽位结局 | 一个槽位对应模型的一次 ToolCall。执行器返回 `Cancelled` 时写为 `Indeterminate(Cancelled)`，理由是分发后的取消不能说明效果没有发生；返回 `Deadline` 时不写终态，槽位读作 `Indeterminate(NoResult)` | [调用槽位](../architecture/session/steps.md#调用槽位)、[ADR 0006 第 7 节](0006-tree-session-and-global-redb-store.md#7-调用槽位) |
 | 接回边界 | 父子槽位、receipt 持久化、新工具配置节与对应的会话库升版，在接回前另立 ADR 决定 | [ADR 0009 第 7 节](0009-remove-legacy-lancet-tool-executor.md#7-新-lancet-的接回边界) |
 | IM 的工具 | 接回新 LANCET 的 ADR 同时决定 IM 发起的轮次能用哪些工具、是否按发送者区分权限 | [ADR 0011 第 14 节](0011-im-gateway-inside-backend.md#14-工具) |
-| lancet-protocol | lancet 仓库的节点协议：Unix 域套接字上 4 字节大端长度前缀的 JSON 帧，单帧至多 8 MiB；`hello`、`describe`、`execute`、`cancel`、`receipt` 五个操作；节点身份 `node_id` 与目录摘要 `catalog_digest`；每个 `invocation_id` 至多执行一次，查询未知 id 时登记围栏；五种结局；每次受理的调用都有回执，断连或超时后经回执对账 | [lancet ADR 0001](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/adr/0001-lancet-protocol.md)、[lancet 协议合同](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/architecture/lancet-protocol.md) |
-| lancet 的 `act` | `act` 是 `lancet-node` 对模型可见的唯一工具：节点内的 WASM 组件运行 Starlark 脚本，脚本经句柄方法调用节点的 API 工具。回执中每次子调用只记 `{tool, outcome}`，effect 按整次 `act` 汇总 | [lancet ADR 0002](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/adr/0002-lancet-node-api-tools-and-act.md)、[lancet `act` 合同](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/architecture/lancet-node/act.md)、lancet `crates/lancet-protocol/src/receipt.rs:66-68` |
-| 留给 LATTICE 的事项 | 挂载列表、开轮冻结目录、多节点挂载时的工具命名或目标路由，以及是否依据对账结果收敛 `Indeterminate` 槽位 | [lancet 协议合同的范围之外](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/architecture/lancet-protocol.md#范围之外) |
+| lancet-protocol | lancet 仓库的节点协议：Unix 域套接字上 4 字节大端长度前缀的 JSON 帧，单帧至多 8 MiB；`hello`、`describe`、`execute`、`cancel`、`receipt` 五个操作；节点身份 `node_id` 与目录摘要 `catalog_digest`；每个 `invocation_id` 至多执行一次，查询未知 id 时登记围栏；五种结局；每次受理的调用都有回执，断连或超时后经回执对账 | [lancet ADR 0001](https://github.com/aztr1n/lancet/blob/bf35a9e/docs/adr/0001-lancet-protocol.md)、[lancet 协议合同](https://github.com/aztr1n/lancet/blob/bf35a9e/docs/architecture/lancet-protocol.md) |
+| lancet 的 `act` | `act` 是 `lancet-node` 对模型可见的唯一工具：节点内的 WASM 组件运行 Starlark 脚本，脚本经句柄方法调用节点的 API 工具。回执中每次子调用只记 `{tool, outcome}`，effect 按整次 `act` 汇总 | [lancet ADR 0002](https://github.com/aztr1n/lancet/blob/bf35a9e/docs/adr/0002-lancet-node-api-tools-and-act.md)、[lancet `act` 合同](https://github.com/aztr1n/lancet/blob/bf35a9e/docs/architecture/lancet-node/act.md)、lancet `crates/lancet-protocol/src/receipt.rs:66-68` |
+| 留给 LATTICE 的事项 | 挂载列表、开轮冻结目录、多节点挂载时的工具命名或目标路由，以及是否依据对账结果收敛 `Indeterminate` 槽位 | [lancet 协议合同的范围之外](https://github.com/aztr1n/lancet/blob/bf35a9e/docs/architecture/lancet-protocol.md#范围之外) |
 
 ### 问题
 
@@ -64,8 +64,8 @@ status: accepted
 | 事实 | 出处 |
 | --- | --- |
 | Agent Skills：技能是含 `SKILL.md` 的目录，frontmatter 必填 `name`（至多 64 个字符，小写字母、数字与连字符，与目录同名）与 `description`（至多 1024 个字符）；按“名字与描述、正文、附属文件”三层渐进加载；客户端扫描用户级目录与项目内的 `.agents/skills/`，项目内的技能可能不可信 | <https://agentskills.io/specification>、<https://agentskills.io/client-implementation/adding-skills-support> |
-| `starlark` 0.14.2 的堆用 `bumpalo` 分配，`bumpalo` 的块经全局分配器取得；`starlark` 自带的堆上限与取消检查只是尽力而为 | `starlark` 0.14.2 `src/values/layout/heap/arena.rs`、`bumpalo` 3.20 的 `new_chunk`；[lancet `act` 合同的解释器一节](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/architecture/lancet-node/act.md#解释器) |
-| 原生进程运行 Starlark 脚本约 6 ms，预编译的 WASM 组件约 12 ms，均含进程启动 | [lancet ADR 0002 已核实的事实](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/adr/0002-lancet-node-api-tools-and-act.md#已核实的事实) |
+| `starlark` 0.14.2 的堆用 `bumpalo` 分配，`bumpalo` 的块经全局分配器取得；`starlark` 自带的堆上限与取消检查只是尽力而为 | `starlark` 0.14.2 `src/values/layout/heap/arena.rs`、`bumpalo` 3.20 的 `new_chunk`；[lancet `act` 合同的解释器一节](https://github.com/aztr1n/lancet/blob/bf35a9e/docs/architecture/lancet-node/act.md#解释器) |
+| 原生进程运行 Starlark 脚本约 6 ms，预编译的 WASM 组件约 12 ms，均含进程启动 | [lancet ADR 0002 已核实的事实](https://github.com/aztr1n/lancet/blob/bf35a9e/docs/adr/0002-lancet-node-api-tools-and-act.md#已核实的事实) |
 
 ## 决策
 
@@ -457,13 +457,13 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | 逐次的 effect | 子调用先记录再分发，effect 由记录派生，进入会话事实与模型上下文（第 5、7 节） |
 | 取消、截止与对账 | 每种结局都写入槽位终态；断连后经回执对账，不重放（第 5、6 节） |
 | 技能 | 节点上的文件，三层渐进披露（第 9 节） |
-| 文件与进程 | `lancet-node` 的 `fs.*` 与 `proc.*`：直接读写授权的目录，进程在每次调用新建的沙箱中运行（[lancet ADR 0003](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/adr/0003-direct-workspace-and-per-call-sandbox.md)） |
-| 网络 | `lancet-node` 的 `http.fetch`，以及执行环境经代理出网：按域名白名单放行，每次外发记入回执（[lancet #9](https://github.com/Skyline10124/lancet/issues/9)） |
+| 文件与进程 | `lancet-node` 的 `fs.*` 与 `proc.*`：直接读写授权的目录，进程在每次调用新建的沙箱中运行（[lancet ADR 0003](https://github.com/aztr1n/lancet/blob/bf35a9e/docs/adr/0003-direct-workspace-and-per-call-sandbox.md)） |
+| 网络 | `lancet-node` 的 `http.fetch`，以及执行环境经代理出网：按域名白名单放行，每次外发记入回执（[lancet #9](https://github.com/aztr1n/lancet/issues/9)） |
 
 后续的发展方向，不在本 ADR 中设计：
 
 - 远程服务的凭据：节点保存凭据，在请求时附上，工具与模型都看不到。
-- 跨 `act` 的状态，例如一直开着的浏览器：需要状态的作用域与结束信号，并与 [lancet ADR 0002 否决的持久执行环境](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/adr/0002-lancet-node-api-tools-and-act.md#否决的方案)一起权衡。
+- 跨 `act` 的状态，例如一直开着的浏览器：需要状态的作用域与结束信号，并与 [lancet ADR 0002 否决的持久执行环境](https://github.com/aztr1n/lancet/blob/bf35a9e/docs/adr/0002-lancet-node-api-tools-and-act.md#否决的方案)一起权衡。
 - 第三方工具的安装：节点加载第三方构建的 API 工具。
 - 非 HTTP 出网，例如直连数据库的 TCP 连接。
 
@@ -569,7 +569,7 @@ CXP 不兼容 MCP，也不做 MCP 的适配。CXP 当前计划提供的能力：
 | `lattice-act` 的内存用 `RLIMIT_AS`、`lattice.service` 的 `MemoryMax=` 或每次 `act` 一个 cgroup 叶组限制 | `RLIMIT_AS` 限的是地址空间；`MemoryMax=` 是后台与全部 `act` 共用的上限，限不住单个 `act`；叶组要复制 lancet 约 520 行 cgroup 代码，只为管住一个单进程的子进程 |
 | 用 FUSE 给出统一的文件视图，处理跨节点的别名 | 非特权的 `FUSE_PASSTHROUGH` 不可用（lancet ADR 0002 实测）；LATTICE 会进入文件 I/O 路径；别名问题依旧 |
 | 要求各 CXP 节点的句柄名全局唯一，冲突时报错或自动加前缀 | 节点名下的命名空间更简单；别名问题仍要按真实路径核对 |
-| 句柄也可作普通参数，在 `arguments` 中按句柄名编码 | lancet 的[首批 API 工具](https://github.com/Skyline10124/lancet/blob/bf35a9e/docs/architecture/lancet-node/tools.md#首批-api-工具)都只作用于一个句柄，`proc.run` 以目录名字符串指定 `cwd`；为它要另定编码，静态检查还要拦跨节点传句柄，只服务没有使用方的形状 |
+| 句柄也可作普通参数，在 `arguments` 中按句柄名编码 | lancet 的[首批 API 工具](https://github.com/aztr1n/lancet/blob/bf35a9e/docs/architecture/lancet-node/tools.md#首批-api-工具)都只作用于一个句柄，`proc.run` 以目录名字符串指定 `cwd`；为它要另定编码，静态检查还要拦跨节点传句柄，只服务没有使用方的形状 |
 | 节点另报 `display_name` 或自报名字 | 同一节点有两个给人看的名字；名字只出现在套接字的文件名里，同一目录中文件名唯一 |
 | 读取项目内的节点定义或选择 | 项目目录不可信；选用节点即授予执行能力 |
 | 保留 `NoTools` | 没有 CXP 挂载时 `act` 执行器给出同样的空目录 |

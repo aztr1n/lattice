@@ -92,7 +92,7 @@ EOF
     trap 'exit 143' TERM
     download_dir=$(mktemp -d "${TMPDIR:-/tmp}/lattice-download.XXXXXX")
 
-    base=https://github.com/Skyline10124/lattice/releases/download/nightly
+    base=https://github.com/aztr1n/lattice/releases/download/nightly
     archive=lattice-nightly-x86_64-unknown-linux-gnu.tar.gz
     printf '正在下载 LATTICE nightly…\n'
     for file in "$archive" SHA256SUMS; do

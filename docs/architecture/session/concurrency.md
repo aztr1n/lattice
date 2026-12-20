@@ -84,7 +84,7 @@ stateDiagram-v2
 | 单轮图片 | 最多 8 张、原始字节合计最多 10 MiB，重复的图片按出现次数累计；超限在接受前拒绝 | 同上 |
 | 工具目录 | 规范 JSON 最多 1 MiB；新目录超限拒绝，已存目录不合法时报损坏 | [ADR 0009](../../adr/0009-remove-legacy-lancet-tool-executor.md#4-会话库升版与存储收敛) |
 | 调用结果 | Succeeded 载荷的规范 JSON 最多 65,536 字节；超过时只存摘要与长度，见[调用槽位](steps.md#调用槽位) | — |
-| 有效 profile | `agent.toml` 最多 16 MiB，`schema_version` 为 1，只接受 `[agent]`、`[prompt]` 与可选的 `[llm]`；系统提示最多 2 MiB；Agent 名最多 128 字节；模型引用的 provider 部分最多 64 字节、模型部分最多 4,096 字节；`max_retries` ≤ 10；退避初始与最大值都 ≤ 60 秒，且最大值不小于初始值；`timeout_secs`（Turn deadline）为 1–86,400 秒，未设置时 300 秒。无效时在 `configure` 时按配置错误拒绝 | 86,400 秒的上限让超过 SIWC token 有效期的 Turn 成为实际用法（[ADR 0010](../../adr/0010-protocol-adapters-and-configured-providers.md)）；粒度与默认值由 [#222](https://github.com/Skyline10124/lattice/issues/222) 裁决 |
+| 有效 profile | `agent.toml` 最多 16 MiB，`schema_version` 为 1，只接受 `[agent]`、`[prompt]` 与可选的 `[llm]`；系统提示最多 2 MiB；Agent 名最多 128 字节；模型引用的 provider 部分最多 64 字节、模型部分最多 4,096 字节；`max_retries` ≤ 10；退避初始与最大值都 ≤ 60 秒，且最大值不小于初始值；`timeout_secs`（Turn deadline）为 1–86,400 秒，未设置时 300 秒。无效时在 `configure` 时按配置错误拒绝 | 86,400 秒的上限让超过 SIWC token 有效期的 Turn 成为实际用法（[ADR 0010](../../adr/0010-protocol-adapters-and-configured-providers.md)）；粒度与默认值由 [#222](https://github.com/aztr1n/lattice/issues/222) 裁决 |
 | provider 配置 | `providers.toml` 与 `auth.json` 见[模型接入合同的限制](../llm/README.md#限制)，`base_url` 见 [provider 字段](../llm/providers.md#字段) | — |
 | 模型请求体 | 单次请求编码后最多 32 MiB，是本地内存预算；接受前超限返回 BadRequest，执行中超限以不可重试的失败关闭这一轮，见[发送前检查与大小限制](../llm/protocols.md#发送前检查与大小限制) | — |
 | IPC 帧 | 单帧 JSON 最多 16 MiB；请求（含 `submit`、`feed`、`context_op`）须装入单帧，CLI 与 TUI 发送前精确计算帧长，超限在本地以 BadRequest 拒绝，CLI 在需要的 `configure` 之前完成这项检查；超过单帧的响应由连接层分帧 | — |
