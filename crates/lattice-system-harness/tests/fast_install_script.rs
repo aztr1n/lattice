@@ -32,7 +32,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 case "$url" in
-    https://github.com/Skyline10124/lattice/releases/download/nightly/*) ;;
+    https://github.com/aztr1n/lattice/releases/download/nightly/*) ;;
     *) printf '未知下载地址：%s\n' "$url" >&2; exit 99 ;;
 esac
 printf '%s\n' "$url" >> "$FIXTURE_ROOT/download.log"

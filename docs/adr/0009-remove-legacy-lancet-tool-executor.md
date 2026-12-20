@@ -37,7 +37,7 @@ LATTICE 与旧 LANCET 同处一个仓库，依赖双向交叉（按 `main` 的 `
 - LATTICE 只保留会话树、模型循环、多步工具循环骨架与单一窄接口 `ToolExecutor`；进行中工具调用的 `deadline` 由执行器负责，到期返回 `Deadline` 且不补写槽位终态；生产默认无工具，测试经专用 cargo feature 与环境变量开启确定性假工具。
 - `lattice audit`、`lattice lancet`、审计/操作员 IPC 与调用变更日志表全部删除；保留 `invocation_index`。
 - `agent.toml` 删除 `[lancet]` 与 `[tools]` 两节，遇到残留配置时明确报错拒绝。
-- 四份旧 LANCET 合同从仓库直接删除（不移入 `.gitignore` 忽略的 `docs/archive/`）；需要参考时链接到固定提交的版本，形如 `https://github.com/Skyline10124/lattice/blob/4842b13a9aaaff9a86ea67ae90c13b02b9d5ee06/docs/architecture/lancet.md`。
+- 四份旧 LANCET 合同从仓库直接删除（不移入 `.gitignore` 忽略的 `docs/archive/`）；需要参考时链接到固定提交的版本，形如 `https://github.com/aztr1n/lattice/blob/4842b13a9aaaff9a86ea67ae90c13b02b9d5ee06/docs/architecture/lancet.md`。
 - 全局实施顺序：本 ADR（0009）→ ADR 0012（`#387`，会话设置）→ ADR 0011（`#333`，后台托管与 IM）。
 
 ## 决策

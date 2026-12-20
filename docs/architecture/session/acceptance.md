@@ -94,7 +94,7 @@ cause = ProviderError { retryable }
 ```
 
 - **每步发送前检查。** 每次发送前，按与接受预检相同的规则检查当次请求：目标模型不再支持历史中的图片，或追加工具结果后请求体超过本地预算时，不发出请求，以不可重试的 `ProviderError` 结束本次尝试并关闭 Step 与 Turn。
-- **尝试前配置失效。** 尝试前重新解析配置失败时，仍写入一次 `Sent`，随即以不可重试的 `ProviderError` 结束且不发送请求（暂行写法，见 [#331](https://github.com/Skyline10124/lattice/issues/331)）。
+- **尝试前配置失效。** 尝试前重新解析配置失败时，仍写入一次 `Sent`，随即以不可重试的 `ProviderError` 结束且不发送请求（暂行写法，见 [#331](https://github.com/aztr1n/lattice/issues/331)）。
 - **`finish_reason`** 的归一规则见[适配器的职责](../llm/protocols.md#适配器的职责)，读取时的结局推导见[关闭 Step 与 Turn](steps.md#关闭-step-与-turn)。
 
 | 尝试结果 | 保存什么及下一动作 |
@@ -113,7 +113,7 @@ cause = ProviderError { retryable }
 
 自动重试沿用这一步开始时的上下文。新请求在同一 Step 下追加一次尝试，从头生成。后续步骤或轮次如何选取正文见[模型投影](conversation.md#回放与跨-provider-投影)。
 
-**预算。** 模型步骤上限为 32，profile 不能放宽；每步尝试数由 profile 冻结，最多 11 次，重试不消耗模型步骤。达到步骤上限时保留已写入的节点，以步骤级原因 `Stop` 关闭 Turn。Turn 的单调时钟 deadline 在接受事务提交后开始，限制之后的 provider 请求与 Tool 分发；槽位结果与 Step 关闭等必要写入不受它约束。后台重启后不继续执行未关闭的 Turn，也不重建剩余时间。`Deadline` 与 `OutputLimit` 的数值与粒度由 [#222](https://github.com/Skyline10124/lattice/issues/222) 另行裁决。
+**预算。** 模型步骤上限为 32，profile 不能放宽；每步尝试数由 profile 冻结，最多 11 次，重试不消耗模型步骤。达到步骤上限时保留已写入的节点，以步骤级原因 `Stop` 关闭 Turn。Turn 的单调时钟 deadline 在接受事务提交后开始，限制之后的 provider 请求与 Tool 分发；槽位结果与 Step 关闭等必要写入不受它约束。后台重启后不继续执行未关闭的 Turn，也不重建剩余时间。`Deadline` 与 `OutputLimit` 的数值与粒度由 [#222](https://github.com/aztr1n/lattice/issues/222) 另行裁决。
 
 **输出上限。** 流组装按 UTF-8 字节持续计量，超限立即停止消费，记为 `OutputLimit`；写入会话库时按同一规则对完整回复再核对一次，超限的回复不写入。这些是对话协议与组装器的限制，不是容量或延迟的测量结论：
 

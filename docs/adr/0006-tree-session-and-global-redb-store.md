@@ -17,7 +17,7 @@ ADR 0005 把会话、进行中的 Turn 与调用事实放在三个私有 Git 仓
 
 - 进行中的 Turn 先写不可变的 PendingTurn journal，结束时再整体发布 TurnCommit；为发布中断另设 TurnClosing 阶段、永久结果 pin 和逐项拒绝检查。
 - 调用账本是独立的只追加 ledger，靠周期 anchor checkpoint 控制冷启动成本；跨库时序靠 5 段式 per-binding 顺序和候选修订流程维持。
-- 保存层为防引用间不一致累积了大量相互印证的检查。#217 [评论](https://github.com/Skyline10124/lattice/issues/217#issuecomment-5798632309)列出 48+2 处只在人为构造条件下起作用的冗余检查。
+- 保存层为防引用间不一致累积了大量相互印证的检查。#217 [评论](https://github.com/aztr1n/lattice/issues/217#issuecomment-5798632309)列出 48+2 处只在人为构造条件下起作用的冗余检查。
 
 这些结构不来自会话语义，而来自"多个引用无法原子更新"。同时会话本身是线性的：`checkout`、`reset`、命名分支和 `diff` 直接暴露 Git 表示，用户要理解 OID 才能回到旧位置。
 

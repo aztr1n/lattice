@@ -22,7 +22,7 @@ status: active
 | GitHub Issue 与 PR | 任务、提案、进展与审查 | 正在做什么 |
 
 - 合同写“现在怎样”，ADR 写“为什么这样”；现行规则以合同为准。
-- 已从仓库删除的文档由 Git 历史保存。仓库内的文档引用它时，链接到固定提交的版本：`https://github.com/Skyline10124/lattice/blob/<提交>/<路径>`。
+- 已从仓库删除的文档由 Git 历史保存。仓库内的文档引用它时，链接到固定提交的版本：`https://github.com/aztr1n/lattice/blob/<提交>/<路径>`。
 - `cargo xtask docs-check` 只检查 Git 跟踪的文件，`docs/archive/` 不在其中；仓库内的文档链接到 `docs/archive/` 时，报为目标不存在。
 - 任务进展、测试通过的数量和审查过程记在 Issue 与 PR 里。
 - 合同、指南与 `AGENTS.md` 写到测试时，只写测试的原则与运行入口；测试名、测试内容与覆盖关系以测试代码为准，见[测试工程](../development/testing.md)。
