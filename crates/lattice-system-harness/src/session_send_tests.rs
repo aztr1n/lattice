@@ -633,7 +633,7 @@ fn view_state_keeps_written_facts_and_allows_repeated_values() {
         "progress":{"progress":"ended","end":{"end":"completed"},"diagnostic":null},
         "end":{"end":"completed","step":{"turn_id":"t","model_step_ordinal":0}},"retry_delay_ms":null});
     let slot = |id: &str, state: &str, outcome: &str| {
-        json!({"invocation_id":id,"binding":{"method":"observe__workspace"},
+        json!({"invocation_id":id,"subcalls":[],"binding":{"method":"observe__workspace"},
             "progress":{"state":state},"outcome":outcome,"reason":null})
     };
     let mut base = step(
@@ -690,11 +690,10 @@ fn view_state_keeps_written_facts_and_allows_repeated_values() {
         Some(summary("failed", &stop("process_exit"))),
         "",
     );
-    let stopped = json!({"progress":"ended","end":{"end":"stopped","cause":{"cause":"process_exit"}},"diagnostic":null});
+    let stopped = json!({"progress":"ended","end":{"end":"stopped","partial_text":null,"cause":{"cause":"process_exit"}},"diagnostic":null});
     without_reply["step"]["attempts"] = base["step"]["attempts"].clone();
     without_reply["step"]["attempts"][0]["progress"] = stopped;
-    without_reply["step"]["attempts"][0]["end"] =
-        json!({"end":"stopped","cause":{"cause":"process_exit"},"diagnostic":null});
+    without_reply["step"]["attempts"][0]["end"] = json!({"end":"stopped","partial_text":null,"cause":{"cause":"process_exit"},"diagnostic":null});
     assert!(parse_record(&without_reply).is_ok());
     for (origin, error) in &invalid_origins {
         let mut invalid = without_reply.clone();

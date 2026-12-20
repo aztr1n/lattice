@@ -1,10 +1,13 @@
 [workspace]
 resolver = "3"
+exclude = ["crates/lattice-act"]
 members = [
     "crates/net-guard",
     "crates/lattice-redact",
     "crates/lattice-store",
     "crates/lattice-ipc",
+    "crates/lattice-cxp",
+    "crates/lattice-cxp-gateway",
     "crates/lattice-local",
     "crates/lattice-llm",
     "crates/lattice-server",
@@ -34,6 +37,8 @@ net-guard       = { path = "crates/net-guard" }
 lattice-redact  = { path = "crates/lattice-redact" }
 lattice-store    = { path = "crates/lattice-store" }
 lattice-ipc      = { path = "crates/lattice-ipc" }
+lattice-cxp      = { path = "crates/lattice-cxp" }
+lattice-cxp-gateway = { path = "crates/lattice-cxp-gateway" }
 lattice-local    = { path = "crates/lattice-local" }
 lattice-llm      = { path = "crates/lattice-llm" }
 lattice-server   = { path = "crates/lattice-server" }
@@ -53,6 +58,7 @@ getrandom = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 jsonwebtoken = { version = "11.1", default-features = false, features = ["aws_lc_rs"] }
 redb = "4.3.0"
 regex = "1"

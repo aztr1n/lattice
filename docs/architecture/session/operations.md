@@ -24,15 +24,15 @@ status: active
 
 | 用途与 IPC 消息 | 客户端入口（`lattice-local`） | 输入及前提 | 输出与效果 |
 | --- | --- | --- | --- |
-| 配置会话：`configure` | `LocalClient::configure_once`、`configure` | `New(SessionId)` 或 `Existing(SessionId)`、工作区路径（必须是存在的规范绝对路径，后台规范化后与传入值核对，不符返回 BadRequest），以及可选的 `agent`、`model`、`effort`；`New` 必须给出 `agent` | 新建草稿会话并写入初始会话设置，或核对项目绑定后更新已有会话的设置；返回会话头与可选的档位调整，观察者收到新的会话头，见[会话设置](settings.md) |
+| 配置会话：`configure` | `LocalClient::configure_once`、`configure` | `New(SessionId)` 或 `Existing(SessionId)`、工作区路径（必须是存在的规范绝对路径，后台规范化后与传入值核对，不符返回 BadRequest），以及可选的 `agent`、`model`、`effort`、`node_names`；`New` 必须给出 `agent`，省略 `node_names` 时取 [`nodes.toml` 的 `default`](../cxp/gateway.md#默认名单) | 新建草稿会话并写入初始会话设置，或核对项目绑定后更新已有会话的设置；返回会话头与可选的档位调整，观察者收到新的会话头，见[会话设置](settings.md) |
 | 解析会话身份：`resolve_session` | `LocalClient::resolve_session` | 完整 `SessionId` 或至少 4 个字符的前缀 | 精确身份优先，否则按前缀匹配；不足 4 个字符返回 BadRequest，无匹配返回 NotFound，多条匹配列出候选并返回 BadRequest |
 | 查看会话：`list`、`log` | `LocalClient::list_sessions`、`log` | 无，或 SessionId | `list` 列出全部会话（含草稿会话）及其项目绑定、当前节点、节点数、更新时间与未关闭的最后一轮；`log` 给出项目绑定、当前位置、当前 agent 与未关闭的最后一轮，再以树形列出全部节点并标出当前位置 |
 | 观察会话：`watch` | `LocalTurn`（`LocalClient::observe`、`follow_turn`、`start_turn`） | SessionId | 推送会话头、当前路径上最近几轮的对话条目、之后变化的条目与生成中的文字，见[观察与重连](recovery.md#观察与重连)；会话不存在时返回 NotFound |
-| 查看会话头：`head` | `LocalClient::session_head` | SessionId | 返回与视图开头相同的会话头：当前位置、当前 agent、模型、provider、推理档位、设置版本、当前位置所属的一轮与它有没有 Owner、后台已知的执行诊断，以及窗口是否有更早历史。当前位置停在根、`Input` 或 `ContextOp` 节点时所属的一轮为空，所以不能据此判断草稿会话。会话不存在时返回 NotFound |
+| 查看会话头：`head` | `LocalClient::session_head` | SessionId | 返回与视图开头相同的会话头：当前位置、当前 agent、模型、provider、推理档位、CXP 节点名单（`node_names`）、设置版本、当前位置所属的一轮与它有没有 Owner、后台已知的执行诊断，以及窗口是否有更早历史。当前位置停在根、`Input` 或 `ContextOp` 节点时所属的一轮为空，所以不能据此判断草稿会话。会话不存在时返回 NotFound |
 | 查看一个 Turn：`turn` | `LocalClient::turn`、`wait_for_turn` | TurnId | 返回这一轮的 `TurnSummary` 与全部 Step 节点；请求仍在准入时返回在途，没有这个请求时返回 NotFound；接受结果不明时用它找回 |
 | 投喂输入：`feed` | `LocalClient::feed` | 已有会话、工作区路径、来源渠道、保序的文本与图片片段，可选期望位置 | 写入一条 `Input` 节点并推进当前位置，观察者实时收到新条目；不触发模型请求 |
 | 上下文操作：`context_op` | `LocalClient::context_op` | 已有会话、工作区路径、`ContextOp`、供替换引用的图片，可选期望位置 | 写入一条 `ContextOp` 节点并推进当前位置，观察者实时收到新条目；编辑不合法返回 BadRequest |
-| 独立触发：`trigger` | `LocalClient::trigger`、`start_trigger`、`start_trigger_submission` | 已有会话、TurnId、工作区路径、触发渠道，可选期望设置与期望位置；不携带新输入 | 当前路径归约后的有效上下文为空时返回 BadRequest；否则与 `submit` 一样接受并执行一轮 |
+| 独立触发：`trigger` | `LocalClient::trigger`、`start_trigger`、`start_trigger_submission` | 已有会话、TurnId、工作区路径、触发渠道，可选期望设置与期望位置；不携带新输入 | 有效上下文不满足 [`trigger` 的准入要求](acceptance.md#请求接受)时返回 BadRequest；否则与 `submit` 一样接受并执行一轮 |
 | 提交：`submit` | `LocalClient::start_turn`、`start_submission`（返回 `LocalTurn`） | 已有会话、TurnId、工作区路径、触发渠道、一条或多条带渠道的输入，可选期望设置与期望位置 | 接受后由 `LocalTurn` 交付接受回执与观察更新，见[请求接受](acceptance.md#请求接受)与[请求身份与找回](recovery.md#请求身份与找回) |
 | 检查有效上下文：`inspect` | `LocalClient::inspect` | SessionId 与可选位置（缺省为当前位置） | 纯只读，不受活跃 Turn 影响；会话或节点不存在时返回 NotFound |
 | 查看用量：`usage` | `LocalClient::usage` | SessionId 或前缀 | 见[当前路径的用量查询](#当前路径的用量查询) |
@@ -97,7 +97,7 @@ status: active
 
 1. 带 `--session` 时解析会话前缀，否则生成新的 SessionId；生成 TurnId 后**先输出写明身份的 `submit` 记录**，再读取当前目录。之后无论在哪一步中断，都能按这条记录中的 TurnId 找回；中断在提交发出之前时，查询返回 NotFound。
 2. 读取图片并在本地预检单轮上限与帧长；未通过时输出 `rejected` 回执并退出 `2`，不执行 `configure`，因此不会留下草稿会话。
-3. 决定是否先执行 `configure`：不带 `--session` 时执行 `configure(New)`；带 `--session` 且给出了 `--agent`、`--model` 或 `--effort` 之一时执行 `configure(Existing)`；三者都没给时跳过。
+3. 决定是否先执行 `configure`：不带 `--session` 时执行 `configure(New)`；带 `--session` 且给出了 `--agent`、`--nodes`、`--model` 或 `--effort` 之一时执行 `configure(Existing)`，都没给时跳过。
 4. 执行了 `configure` 时按结果继续（`configure` 只发一次，重跑命令是安全的，见[configure 的找回](recovery.md#configure-的找回)）：
 
    | 结果 | CLI 的输出与后续 |
@@ -133,6 +133,8 @@ status: active
 
 结局在本轮最后一个 Step 条目的 `TurnSummary` 中，不另设结束记录。没有执行 `configure` 时没有 `configure` 记录。
 
+人类可读跟随输出按节点与请求序号补齐持久停止正文，前后请求正文间空一行；每次停止正文输出后刷新 stdout，并在 stderr 输出一次 `提示：第 {n} 次请求已中断，回复不完整`，序号从 1 开始。`--json` 沿用上述记录，停止正文由 `entry.step.attempts[*].end.partial_text` 承载。
+
 写明身份的 `submit` 之后，这次提交以一条回执结束（进程被杀除外）：
 
 | 回执 | 含义 | 退出码 |
@@ -146,7 +148,7 @@ status: active
 
 ### 查看一轮与取消
 
-- `session turn` 给出 `TurnSummary`，并按步骤序号列出该轮全部 Step 节点的进度、结束方式、尝试与槽位结果；不含冻结配置中的秘密。请求仍在准入时输出在途说明并退出 `0`。这是命令行按 TurnId 读取一轮的唯一入口。
+- `session turn` 给出 `TurnSummary`，并按步骤序号列出该轮全部 Step 节点的进度、结束方式、尝试与槽位结果。停止尝试有正文时，在该次请求下方标明序号和“回复不完整”，正文按 JSON 字符串转义为一行。输出不含冻结配置中的秘密。请求仍在准入时输出在途说明并退出 `0`。这是命令行按 TurnId 读取一轮的唯一入口。
 - `session turn --follow` 遇到请求在准入时等它结束；已接受则观察这一轮直至结束；这一轮已结束且条目不在当前视图中时，只给结局、不给回复正文；没有这个请求时报告 NotFound 并退出 `2`。
 - `session cancel <SESSION_ID>` 取消会话当前正在执行的一轮，并输出它的 TurnId；已接管、未接管或没有可取消的一轮时退出 `0`；取消结果不明时输出状态为 `unknown` 的取消记录并退出 `1`；会话不存在时退出 `2`。
 

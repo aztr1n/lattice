@@ -360,6 +360,7 @@ StartLimitBurst=5\n\
 Type=notify\n\
 ExecStart={daemon_exec} --state-root {state_root_exec} --drain-timeout {drain}\n\
 TimeoutStopSec={stop}\n\
+KillMode=mixed\n\
 NotifyAccess=main\n\
 Restart=on-failure\n\
 RestartSec=5\n\
@@ -587,7 +588,7 @@ impl CompatiblePeerFixture {
                             "epoch": "epoch-diff-build",
                             "build_id": "000000000000",
                             "protocol_version": frontend_version,
-                            "store_format_version": 12,
+                            "store_format_version": 15,
                             "stopping": false,
                             "owners": 0,
                             "unconfirmed_operations": 0,
@@ -753,7 +754,7 @@ fn fast_daemon_install_writes_unit_and_enables_service() {
         );
         if unit_body != expected {
             return Err(format!(
-                "默认 unit 内容与 ADR 0011 第 3 节不一致：\n实际：\n{unit_body}\n预期：\n{expected}"
+                "默认 unit 内容与预期不符：\n实际：\n{unit_body}\n预期：\n{expected}"
             ));
         }
 
@@ -1878,6 +1879,7 @@ StartLimitBurst=5\n\
 Type=notify\n\
 ExecStart={root_str}/bin-$HOME-100%%p/lattice-daemon --state-root {root_str}/plain-state --drain-timeout 60s\n\
 TimeoutStopSec=90s\n\
+KillMode=mixed\n\
 NotifyAccess=main\n\
 Restart=on-failure\n\
 RestartSec=5\n\
@@ -1932,6 +1934,7 @@ StartLimitBurst=5\n\
 Type=notify\n\
 ExecStart=\"{root_str}/bin $HOME 100%%p/lattice-daemon\" --state-root {root_str}/plain-state --drain-timeout 60s\n\
 TimeoutStopSec=90s\n\
+KillMode=mixed\n\
 NotifyAccess=main\n\
 Restart=on-failure\n\
 RestartSec=5\n\
@@ -2028,6 +2031,7 @@ StartLimitBurst=5\n\
 Type=notify\n\
 ExecStart={root_str}/escape-base/install-bin/lattice-daemon --state-root \"{root_str}/state dir \\\"quote\\\" 'single' \\\\back\\ttab %%i $$USER\" --drain-timeout 60s\n\
 TimeoutStopSec=90s\n\
+KillMode=mixed\n\
 NotifyAccess=main\n\
 Restart=on-failure\n\
 RestartSec=5\n\
@@ -2362,8 +2366,8 @@ fn check_daemon_store_upgrade_fixture(from_version: u32) {
             let rig = InstallRig::setup(&world, &format!("store-upgrade-v{from_version}"), true)?;
             let (_, daemon_version) = read_build_versions(&rig, &world, &budget, &mut evidence)?;
             let supported = daemon_version.store_format.expect("后台已声明会话库格式");
-            if supported < 13 {
-                return Err(format!("预期后台支持格式版本 >= 13，实际为 {supported}"));
+            if supported < 17 {
+                return Err(format!("预期后台支持格式版本 >= 17，实际为 {supported}"));
             }
             let store_dir = world.session_store_dir();
             let store_path = store_dir.join("lattice.redb");
@@ -2563,8 +2567,16 @@ fn check_daemon_store_upgrade_fixture(from_version: u32) {
                 .as_array()
                 .ok_or("session log 缺少 nodes 数组")?
                 .len();
-            if node_count != 7 {
-                return Err(format!("预期保留 7 个会话树节点，实际 {node_count}"));
+            // v15 增加两轮停止尝试，v16 又增加工具取消和超时各一轮。
+            let expected_nodes = match from_version {
+                11..=14 => 7,
+                15 => 11,
+                _ => 15,
+            };
+            if node_count != expected_nodes {
+                return Err(format!(
+                    "预期保留 {expected_nodes} 个会话树节点，实际 {node_count}"
+                ));
             }
 
             let inspect = rig.run_lattice(
@@ -2600,6 +2612,16 @@ fn check_daemon_store_upgrade_fixture(from_version: u32) {
                 assert_exit_code(&detail, 0).map_err(|e| e.to_string())?;
                 let turn: serde_json::Value =
                     serde_json::from_slice(&detail.stdout).map_err(|e| e.to_string())?;
+                if from_version == 16 && tid == "00000000-0000-4000-8000-000000000001" {
+                    let records = &turn["steps"][0]["slots"][0]["subcalls"];
+                    if records.as_array().map(Vec::len) != Some(1)
+                        || records[0]["ordinal"] != 0
+                        || records[0]["stage"]["outcome"]["content_bytes"] != 12
+                        || records[0]["stage"]["effects"]["completeness"] != "complete"
+                    {
+                        return Err(format!("升级后首轮的子调用回执不符：{records}"));
+                    }
+                }
                 if turn["summary"]["outcome"] != "completed" || !turn["summary"]["notice"].is_null()
                 {
                     return Err(format!("旧轮次应保持完成且无 notice：{turn}"));
@@ -2629,7 +2651,7 @@ fn check_daemon_store_upgrade_fixture(from_version: u32) {
                             .is_some_and(serde_json::Value::is_object)
                         {
                             return Err(format!(
-                                "v12 历史完成尝试应保留 finish_reason 对象：{attempt}"
+                                "v{from_version} 历史完成尝试应保留 finish_reason 对象：{attempt}"
                             ));
                         }
                     }
@@ -2650,6 +2672,43 @@ fn check_daemon_store_upgrade_fixture(from_version: u32) {
                     after_db.1
                 ));
             }
+            if from_version >= 13 && action == "restart" {
+                world
+                    .write_agent_profile("upgrade", "local/upgrade")
+                    .map_err(|e| e.to_string())?;
+                let server =
+                    support::wire_fake_llm(&world, "upgrade", SseScript::plain("升级后新回复"));
+                let driver = LatticeDriver::from_env().map_err(|e| e.to_string())?;
+                let send = lattice_system_harness::SessionSendDriver::new(
+                    &driver, &world, &spec, "upgrade",
+                );
+                let next = send.send("升级后新会话").map_err(|e| e.to_string())?;
+                evidence.record_command("升级后同库新会话", &next.command);
+                if !next.command.is_clean_exit(0) || next.reply_text() != "升级后新回复" {
+                    return Err(format!("升级后新轮失败：{}", next.command.summary()));
+                }
+                world
+                    .restart_daemon()
+                    .map_err(|e| format!("新会话写入后重启后台失败：{e}"))?;
+                let reopened = send
+                    .run_command(&[
+                        "--json",
+                        "session",
+                        "turn",
+                        next.accepted_turn_id().ok_or("新轮未被接受")?,
+                    ])
+                    .map_err(|e| e.to_string())?;
+                evidence.record_command("重开升级库读取新轮", &reopened);
+                if !reopened.is_clean_exit(0) {
+                    return Err("重开升级库查询失败".into());
+                }
+                let saved: serde_json::Value =
+                    serde_json::from_slice(&reopened.stdout).map_err(|e| e.to_string())?;
+                if saved["summary"]["outcome"] != "completed" {
+                    return Err(format!("重开后新轮结局错误：{saved}"));
+                }
+                evidence.record_captures(server.captured_requests());
+            }
 
             world
                 .stop_daemon()
@@ -2668,6 +2727,26 @@ fn fast_daemon_store_upgrade_from_v11_fixture() {
 #[test]
 fn fast_daemon_store_upgrade_from_v12_fixture() {
     check_daemon_store_upgrade_fixture(12);
+}
+
+#[test]
+fn fast_daemon_store_upgrade_from_v13_fixture() {
+    check_daemon_store_upgrade_fixture(13);
+}
+
+#[test]
+fn fast_daemon_store_upgrade_from_v14_fixture() {
+    check_daemon_store_upgrade_fixture(14);
+}
+
+#[test]
+fn fast_daemon_store_upgrade_from_v15_fixture() {
+    check_daemon_store_upgrade_fixture(15);
+}
+
+#[test]
+fn fast_daemon_store_upgrade_from_v16_fixture() {
+    check_daemon_store_upgrade_fixture(16);
 }
 
 #[test]
@@ -2759,7 +2838,7 @@ fn fast_daemon_restart_upgrades_im_ledger_independently_of_session_store() {
         assert_full_output(
             &out_ok.stdout,
             &format!(
-                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{}\n",
+                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 3\n升级前的副本已保存到：{}\n",
                 backup_path.display()
             ),
             "stdout",
@@ -2794,7 +2873,7 @@ fn fast_daemon_restart_upgrades_im_ledger_independently_of_session_store() {
         assert_full_output(
             &out_dual.stdout,
             &format!(
-                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 2\n升级前的副本已保存到：{}\n",
+                "已重启服务 lattice.service\nIM 台账已从版本 1 升级到版本 3\n升级前的副本已保存到：{}\n",
                 backup_path.display()
             ),
             "stdout",
@@ -2810,9 +2889,9 @@ fn fast_daemon_restart_upgrades_im_ledger_independently_of_session_store() {
         let upgraded_ledger: serde_json::Value =
             serde_json::from_slice(&fs::read(&ledger_path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
-        if upgraded_ledger["version"] != 2 {
+        if upgraded_ledger["version"] != 3 {
             return Err(format!(
-                "会话库受阻时 IM 台账仍应升级到 v2，实际：{upgraded_ledger}"
+                "会话库受阻时 IM 台账仍应升级到 v3，实际：{upgraded_ledger}"
             ));
         }
         let status_dual = rig.run_lattice(

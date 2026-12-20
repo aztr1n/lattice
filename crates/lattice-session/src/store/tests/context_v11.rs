@@ -76,6 +76,7 @@ fn feed_input_and_trigger_turn_and_idempotency() {
                 ])
                 .unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: Some(NodeId(0)),
             },
         )
@@ -137,15 +138,23 @@ fn feed_input_and_trigger_turn_and_idempotency() {
         Err(StoreError::Conflict { turn_id }) if turn_id == tid(1)
     ));
 
-    // 5. 关闭第 1 轮后，立即对第 1 轮的结果再次独立触发（Step 0 紧跟 Step 0），核验分页边界 is_unit_start。
+    // 5. 第 1 轮无正文停止后，有效上下文仍以 Input 结尾；再次触发保留 Step 0 紧跟 Step 0 的分页边界。
     db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
         .unwrap();
-    db.close_step(
+    db.stop_attempt(
         &lock,
-        CloseStep::Finish(Box::new(reply(key(tid(1), 0, 0), 0))),
+        stopped(key(tid(1), 0, 0), StopCause::Cancelled),
         now(),
     )
     .unwrap();
+    {
+        let read = db.begin_read().unwrap();
+        let effective = read.effective_context(sid(1), NodeId(2)).unwrap();
+        assert!(matches!(
+            effective.project().last(),
+            Some(ConversationItem::Message(message)) if message.role == MessageRole::User
+        ));
+    }
     let mut second_trigger = empty_trigger;
     second_trigger.turn_id = tid(2);
     let AcceptedTurn::Accepted(detail2) = db.trigger_turn(&lock, second_trigger).unwrap() else {
@@ -172,6 +181,60 @@ fn feed_input_and_trigger_turn_and_idempotency() {
     drop(lock);
     drop(db);
     SessionStore::open(&layout).expect("含纯投喂与独立触发的 v11 会话库必须通过严格打开");
+}
+
+#[test]
+fn trigger_turn_rejects_effective_context_ending_with_step() {
+    let (_dir, _layout, db) = store();
+    let lock = db.try_lock_session(sid(1)).unwrap();
+    let version = create_draft(&db, &lock);
+    db.feed_input(
+        &lock,
+        FeedInput {
+            session_id: sid(1),
+            project_path: project(1),
+            channel: channel("cli"),
+            input: TurnInput::text("请回复".into()).unwrap(),
+            accepted_at: now(),
+            timezone: tz_fallback(),
+            expected_position: None,
+        },
+    )
+    .unwrap();
+    let mut trigger = TriggerTurn {
+        session_id: sid(1),
+        turn_id: tid(1),
+        project_path: project(1),
+        trigger_channel: channel("cli"),
+        config: config(),
+        accepted_at: now(),
+        settings_version: version,
+        expected_position: None,
+    };
+    db.trigger_turn(&lock, trigger.clone()).unwrap();
+    db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
+        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::Finish(Box::new(reply(key(tid(1), 0, 0), 0))),
+        now(),
+    )
+    .unwrap();
+    let before = db.begin_read().unwrap().log(sid(1)).unwrap();
+    trigger.turn_id = tid(2);
+    assert!(matches!(
+        db.trigger_turn(&lock, trigger),
+        Err(StoreError::InvalidInput {
+            field: "context",
+            ..
+        })
+    ));
+    let after = db.begin_read().unwrap().log(sid(1)).unwrap();
+    assert_eq!(
+        after.session.current, before.session.current,
+        "拒绝后当前位置不变"
+    );
+    assert_eq!(after.nodes.len(), before.nodes.len(), "拒绝后节点数不变");
 }
 
 #[test]
@@ -206,6 +269,7 @@ fn apply_context_op_covers_all_seven_variants_and_blob_guards() {
                 ])
                 .unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: None,
             },
         )
@@ -221,6 +285,7 @@ fn apply_context_op_covers_all_seven_variants_and_blob_guards() {
                 channel: channel("tui/comment"),
                 input: TurnInput::text("待替换批注".into()).unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: None,
             },
         )
@@ -481,7 +546,7 @@ fn apply_context_op_covers_all_seven_variants_and_blob_guards() {
         )
         .unwrap();
         let with_pending = read
-            .effective_context_with_pending(sid(1), NodeId(6), &[pending])
+            .effective_context_with_pending(sid(1), NodeId(6), now(), &tz_fallback(), &[pending])
             .unwrap();
         assert_eq!(with_pending.project().len(), 5);
     }
@@ -630,6 +695,11 @@ fn multi_input_accept_turn_batch_limits_and_idempotency() {
         ],
         config: config(),
         accepted_at: now(),
+        timezone: InputTimeZone::new(
+            IanaTimeZone::parse("Asia/Shanghai").unwrap(),
+            TimeZoneSource::Client,
+        )
+        .unwrap(),
         settings_version: version,
         expected_position: Some(NodeId(0)),
     };
@@ -648,6 +718,12 @@ fn multi_input_accept_turn_batch_limits_and_idempotency() {
     diff_channel.inputs[0].0 = channel("cli");
     assert!(matches!(
         db.accept_turn(&lock, diff_channel),
+        Err(StoreError::Conflict { turn_id }) if turn_id == tid(1)
+    ));
+    let mut diff_tz = req.clone();
+    diff_tz.timezone = tz_fallback();
+    assert!(matches!(
+        db.accept_turn(&lock, diff_tz),
         Err(StoreError::Conflict { turn_id }) if turn_id == tid(1)
     ));
     let mut diff_len = req;
@@ -692,6 +768,7 @@ fn open_rejects_corrupted_context_op_on_rewound_branch_and_empty_trigger_step0()
                 channel: channel("tui"),
                 input: TurnInput::text("分支 A 输入".into()).unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: None,
             },
         )
@@ -747,6 +824,7 @@ fn open_rejects_corrupted_context_op_on_rewound_branch_and_empty_trigger_step0()
                 channel: channel("tui"),
                 input: TurnInput::text("前置输入".into()).unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: None,
             },
         )
@@ -823,6 +901,7 @@ fn accept_turn_rejects_empty_batch_before_idempotency_and_never_mutates_store() 
             channel: channel("cli"),
             input: TurnInput::text("先投喂再独立触发".into()).unwrap(),
             accepted_at: now(),
+            timezone: tz_fallback(),
             expected_position: None,
         },
     )
@@ -927,6 +1006,7 @@ fn open_validates_large_branched_tree_and_repeated_empty_triggers_linearly() {
                 channel: channel("cli"),
                 input: TurnInput::text("共享前缀首输入".into()).unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: None,
             },
         )
@@ -993,6 +1073,7 @@ fn open_validates_large_branched_tree_and_repeated_empty_triggers_linearly() {
                     let node = Node::Input {
                         parent,
                         accepted_at: now(),
+                        timezone: Some(tz_fallback()),
                         input: ContextInput::new(
                             channel("cli"),
                             vec![MessageSemantic::Text {
@@ -1123,6 +1204,7 @@ fn open_validates_large_branched_tree_and_repeated_empty_triggers_linearly() {
                     channel: channel("tui"),
                     input: TurnInput::text("将被分叉移出的前置输入".into()).unwrap(),
                     accepted_at: now(),
+                    timezone: tz_fallback(),
                     expected_position: None,
                 },
             )
@@ -1225,6 +1307,7 @@ fn expected_position_guards_all_four_writes_and_inspect_context_reads_any_positi
                 channel: channel("cli"),
                 input: TurnInput::text("错位投喂".into()).unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: Some(NodeId(1)),
             },
         ),
@@ -1243,6 +1326,7 @@ fn expected_position_guards_all_four_writes_and_inspect_context_reads_any_positi
                 channel: channel("cli"),
                 input: TurnInput::text("首条投喂".into()).unwrap(),
                 accepted_at: now(),
+                timezone: tz_fallback(),
                 expected_position: Some(NodeId(0)),
             },
         )

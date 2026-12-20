@@ -1,18 +1,20 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! 协调层的最小工具执行接缝与默认空实现。
+//! 协调层的最小工具执行接缝。
 //!
-//! 协调层只在轮次开始前按会话与工作区打开一次 [`TurnTools`] 冻结工具目录，
+//! 协调层只在轮次开始前按会话与选用的 CXP 节点名打开一次 [`TurnTools`] 冻结工具目录，
 //! 并在单个调用槽位持久提交为 `Started` 之后交接执行，不感知底层运行时或策略细节。
 
 use std::sync::{Arc, atomic::AtomicBool};
 
-use lattice_conversation::{SessionId, ToolError};
+use super::{coordinator::CoordinatorStoreIo, observer::ObserverSink};
+use crate::session::ApiError;
+use lattice_conversation::{
+    InvocationId, NodeId, SessionId, SubcallDispatch, SubcallEffects, SubcallOutcome, ToolOutcome,
+};
 use lattice_session::store::StartedInvocation;
 use tokio::time::Instant;
-
-use crate::root::LocalWorkspaceRoot;
 
 /// 单个工具在轮次冻结目录与模型请求中的公开定义。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,32 +25,57 @@ pub struct ToolSpec {
     pub tool_identity: String,
 }
 
-/// 单次已开始调用的执行结果。
-///
-/// [`ToolOutcome::Deadline`] 表示本次执行因轮次 `deadline` 中止，协调层不提交终态槽位，
-/// 直接关闭当前 Step，使该槽位保持持久 `Started` 并按 `Indeterminate(NoResult)` 读出。
-// 生产默认执行器仅返回 Indeterminate，其余变体由协议匹配与测试/假工具接缝构造。
-#[cfg_attr(
-    not(any(test, feature = "test-utils", feature = "test-fake-tools")),
-    allow(dead_code)
-)]
-#[derive(Clone, Debug, PartialEq)]
-pub enum ToolOutcome {
-    Succeeded(serde_json::Value),
-    Failed(ToolError),
-    Cancelled,
-    Deadline,
-    Indeterminate,
-}
-
 /// 按轮次打开工具目录与执行句柄的可注入接口。
 #[async_trait::async_trait]
 pub trait ToolExecutor: Send + Sync {
     async fn open_turn(
         &self,
         session_id: SessionId,
-        workspace: &LocalWorkspaceRoot,
+        node_names: &[String],
     ) -> std::result::Result<Box<dyn TurnTools>, crate::session::ApiError>;
+}
+
+/// 只向本次已开始的调用提交子调用记录。
+pub struct Subcalls {
+    io: CoordinatorStoreIo,
+    invocation: InvocationId,
+    node: NodeId,
+    observer: Arc<ObserverSink>,
+}
+
+impl Subcalls {
+    pub(crate) fn new(
+        io: CoordinatorStoreIo,
+        started: &StartedInvocation,
+        node: NodeId,
+        observer: Arc<ObserverSink>,
+    ) -> Self {
+        Self {
+            io,
+            invocation: started.binding().invocation_id,
+            node,
+            observer,
+        }
+    }
+
+    pub async fn dispatch(&self, dispatch: SubcallDispatch) -> Result<u32, ApiError> {
+        let ordinal = self.io.dispatch_subcall(self.invocation, dispatch).await?;
+        self.observer.record_subcall(self.node);
+        Ok(ordinal)
+    }
+
+    pub async fn settle(
+        &self,
+        ordinal: u32,
+        outcome: SubcallOutcome,
+        effects: SubcallEffects,
+    ) -> Result<(), ApiError> {
+        self.io
+            .settle_subcall(self.invocation, ordinal, outcome, effects)
+            .await?;
+        self.observer.record_subcall(self.node);
+        Ok(())
+    }
 }
 
 /// 绑定到单个轮次的冻结工具集与调用分发入口。
@@ -61,51 +88,22 @@ pub trait TurnTools: Send + Sync {
         started: StartedInvocation,
         name: &str,
         arguments: serde_json::Value,
+        subcalls: Subcalls,
         cancel: Arc<AtomicBool>,
         deadline: Instant,
     ) -> ToolOutcome;
 }
 
-/// 不暴露任何工具的生产默认执行器。
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct NoTools;
-
-#[async_trait::async_trait]
-impl ToolExecutor for NoTools {
-    async fn open_turn(
-        &self,
-        _session_id: SessionId,
-        _workspace: &LocalWorkspaceRoot,
-    ) -> crate::session::Result<Box<dyn TurnTools>> {
-        Ok(Box::new(Self))
-    }
-}
-
-#[async_trait::async_trait]
-impl TurnTools for NoTools {
-    fn specs(&self) -> &[ToolSpec] {
-        &[]
-    }
-
-    async fn execute(
-        &self,
-        _started: StartedInvocation,
-        _name: &str,
-        _arguments: serde_json::Value,
-        _cancel: Arc<AtomicBool>,
-        _deadline: Instant,
-    ) -> ToolOutcome {
-        // 空目录在注册阶段即按 InvalidBatch 拒绝任何工具调用；此处仅作防御性兜底。
-        ToolOutcome::Indeterminate
-    }
-}
-
-pub(crate) fn default_tool_executor() -> Arc<dyn ToolExecutor> {
+pub(crate) fn default_tool_executor(
+    gateway: Arc<lattice_cxp_gateway::CxpGateway>,
+    build_id: &str,
+    auth: Option<lattice_llm::auth::AuthStore>,
+) -> Arc<dyn ToolExecutor> {
     #[cfg(feature = "test-fake-tools")]
     if let Ok(raw) = std::env::var(fake::TEST_TOOLS_ENV) {
         return Arc::new(fake::FakeToolExecutor::from_env_value(&raw));
     }
-    Arc::new(NoTools)
+    Arc::new(super::act::ActExecutor::new(gateway, build_id, auth))
 }
 
 #[cfg(feature = "test-fake-tools")]
@@ -113,7 +111,7 @@ pub(crate) mod fake {
     //! 仅在显式开启 `test-fake-tools` 时编译的确定性假工具执行器。
     //!
     //! 进程启动环境设置 `LATTICE_TEST_TOOLS`（逗号分隔的工具名列表）时启用；
-    //! 未设置该环境变量时仍注入 [`super::NoTools`]。单个调用的行为由 JSON 参数中的
+    //! 未设置该环境变量时仍使用生产执行器。单个调用的行为由 JSON 参数中的
     //! `"action"` 与可选标记路径字段控制：
     //! - 省略 `"action"` 或 `"action": "read"`：返回 `"value"`（默认固定只读对象）；
     //! - `"action": "append_marker"`：向 `"path"` 指定的绝对路径追加 `"line"`（默认 `<name>:<invocation_id>\n`）；
@@ -139,8 +137,7 @@ pub(crate) mod fake {
     use lattice_session::store::{MAX_TOOL_CONTENT_BYTES, StartedInvocation};
     use tokio::time::Instant;
 
-    use super::{ToolExecutor, ToolOutcome, ToolSpec, TurnTools};
-    use crate::root::LocalWorkspaceRoot;
+    use super::{Subcalls, ToolExecutor, ToolOutcome, ToolSpec, TurnTools};
 
     pub const TEST_TOOLS_ENV: &str = "LATTICE_TEST_TOOLS";
 
@@ -189,7 +186,7 @@ pub(crate) mod fake {
         async fn open_turn(
             &self,
             _session_id: SessionId,
-            _workspace: &LocalWorkspaceRoot,
+            _node_names: &[String],
         ) -> crate::session::Result<Box<dyn TurnTools>> {
             Ok(Box::new(FakeTurnTools {
                 specs: self.specs.clone(),
@@ -212,6 +209,7 @@ pub(crate) mod fake {
             started: StartedInvocation,
             name: &str,
             arguments: serde_json::Value,
+            _subcalls: Subcalls,
             cancel: Arc<AtomicBool>,
             deadline: Instant,
         ) -> ToolOutcome {

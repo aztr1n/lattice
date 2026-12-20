@@ -96,7 +96,77 @@ impl UsageAttempt {
 
 #[derive(serde::Deserialize)]
 struct LogAttempt {
+    #[serde(deserialize_with = "deserialize_log_attempt_progress")]
     progress: AttemptProgress,
+}
+
+#[derive(serde::Deserialize)]
+struct LogAttemptProgress {
+    progress: AttemptStateKind,
+    end: Option<LogAttemptEnd>,
+    diagnostic: Option<LogAttemptDiagnostic>,
+}
+
+#[derive(serde::Deserialize)]
+struct LogAttemptEnd {
+    end: LogAttemptEndKind,
+    cause: Option<StopCause>,
+    #[serde(default, deserialize_with = "deserialize_present_finish_reason")]
+    finish_reason: Option<Option<lattice_conversation::FinishReason>>,
+    #[serde(default, rename = "partial_text")]
+    _partial_text: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LogAttemptEndKind {
+    Completed,
+    Stopped,
+}
+
+#[derive(serde::Deserialize)]
+struct LogAttemptDiagnostic {
+    provider_error: Option<String>,
+}
+
+fn deserialize_present_finish_reason<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<lattice_conversation::FinishReason>>, D::Error> {
+    use serde::Deserialize;
+    Option::deserialize(deserializer).map(Some)
+}
+
+// 先按扁平结构跳过部分正文，再构造结局推导需要的最小进度。
+fn deserialize_log_attempt_progress<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<AttemptProgress, D::Error> {
+    use serde::{Deserialize, de::Error};
+    let value = LogAttemptProgress::deserialize(deserializer)?;
+    match (value.progress, value.end, value.diagnostic) {
+        (AttemptStateKind::Sent, None, None) => Ok(AttemptProgress::Sent),
+        (AttemptStateKind::Ended, Some(end), Some(diagnostic)) => {
+            let end = match (end.end, end.cause, end.finish_reason) {
+                (LogAttemptEndKind::Completed, None, Some(finish_reason)) => {
+                    AttemptEnd::Completed { finish_reason }
+                }
+                (LogAttemptEndKind::Stopped, Some(cause), None) if cause.is_attempt_cause() => {
+                    AttemptEnd::Stopped {
+                        cause,
+                        partial_text: None,
+                    }
+                }
+                _ => return Err(D::Error::custom("尝试结论标签与字段不一致")),
+            };
+            Ok(AttemptProgress::Ended {
+                end,
+                diagnostic: AttemptDiagnostic {
+                    provider_error: diagnostic.provider_error,
+                    invalid_batch: None,
+                },
+            })
+        }
+        _ => Err(D::Error::custom("尝试进度标签与结论或诊断不一致")),
+    }
 }
 
 // 扁平投影供 `log()` 使用：跳过 input、op、reply、slots 与 turn_start.config_digest。
@@ -235,7 +305,9 @@ fn payload_summary(
             }),
             MaterialSummary::NoContent,
         ),
-        ResultPayload::NotExecuted => (None, MaterialSummary::NoContent),
+        ResultPayload::Cancelled | ResultPayload::Deadline | ResultPayload::NotExecuted => {
+            (None, MaterialSummary::NoContent)
+        }
         ResultPayload::Indeterminate(cause) => (
             Some(SlotReason::Indeterminate(*cause)),
             MaterialSummary::NoContent,
@@ -266,6 +338,7 @@ fn slot_detail(slot: &InvocationSlot) -> SlotDetail {
         invocation_id: slot.binding.invocation_id,
         binding: slot.binding.identity.clone(),
         progress: slot_state(slot),
+        subcalls: slot.subcalls.clone(),
         outcome,
         reason,
         material,
@@ -290,7 +363,11 @@ fn attempt(
             step: address,
             finish_reason,
         },
-        AttemptEnd::Stopped { cause } => AttemptEndDetail::Stopped {
+        AttemptEnd::Stopped {
+            cause,
+            partial_text,
+        } => AttemptEndDetail::Stopped {
+            partial_text,
             cause,
             diagnostic: diagnostic.provider_error,
         },
@@ -434,11 +511,15 @@ fn entries(session: SessionId, path: Vec<(NodeId, Node)>) -> Result<Vec<Conversa
     for (node, content) in path {
         match content {
             Node::Input {
-                accepted_at, input, ..
+                accepted_at,
+                timezone,
+                input,
+                ..
             } => {
                 entries.push(ConversationEntry::Input {
                     node,
                     accepted_at,
+                    timezone,
                     input,
                 });
             }
@@ -460,11 +541,25 @@ fn entries(session: SessionId, path: Vec<(NodeId, Node)>) -> Result<Vec<Conversa
     Ok(entries)
 }
 
+pub(super) fn input_record<'a>(
+    id: NodeId,
+    accepted_at: Timestamp,
+    timezone: Option<&InputTimeZone>,
+    input: &'a ContextInput,
+) -> PathRecord<'a> {
+    let (accepted_at, timezone) = project_input_time(accepted_at, timezone);
+    PathRecord::Input {
+        id,
+        accepted_at,
+        timezone,
+        input,
+    }
+}
+
 pub(super) fn resolve_path_with_loader(
     session: SessionId,
     position: NodeId,
-    next_pending_id: Option<NodeId>,
-    pending: &[ContextInput],
+    pending: Option<(NodeId, Timestamp, &InputTimeZone, &[ContextInput])>,
     mut load_node: impl FnMut(NodeId) -> Result<Option<Node>>,
 ) -> Result<EffectiveContext> {
     let mut cursor = position;
@@ -490,7 +585,7 @@ pub(super) fn resolve_path_with_loader(
                 &format!("{session}/{}", cursor.0),
                 "invalid path parent",
             ));
-        }
+        };
         chain.push((cursor, node));
         cursor = parent;
     }
@@ -503,33 +598,16 @@ pub(super) fn resolve_path_with_loader(
     }
     chain.reverse();
 
-    let mut records = Vec::with_capacity(chain.len() + pending.len());
+    let pending_len = pending.map_or(0, |(_, _, _, inputs)| inputs.len());
+    let mut records = Vec::with_capacity(chain.len() + pending_len);
     for (id, node) in &chain {
-        match node {
-            Node::Root => {
-                return Err(corrupt(
-                    "nodes",
-                    &format!("{session}/{}", id.0),
-                    "nonzero root",
-                ));
-            }
-            Node::Input { input, .. } => {
-                records.push(PathRecord::Input { id: *id, input });
-            }
-            Node::ContextOp { op, .. } => {
-                records.push(PathRecord::Op { id: *id, op });
-            }
-            Node::Step { .. } => {
-                if let Some(content) = node.step_content() {
-                    records.push(PathRecord::Step { id: *id, content });
-                }
-            }
+        if let Some(record) = node.path_record(session, *id)? {
+            records.push(record);
         }
     }
-    if !pending.is_empty() {
-        let mut next = next_pending_id.expect("存在 pending 输入时必须提供起始节点序号");
-        for input in pending {
-            records.push(PathRecord::Input { id: next, input });
+    if let Some((mut next, accepted_at, timezone, inputs)) = pending {
+        for input in inputs {
+            records.push(input_record(next, accepted_at, Some(timezone), input));
             next = next_sequence(next.0, "node").map(NodeId)?;
         }
     }
@@ -824,8 +902,12 @@ impl SessionRead {
 
     /// 读取指定轮次随 `Step 0.turn_start.input_nodes` 绑定的全部上下文输入。
     pub fn turn_inputs(&self, session: SessionId, turn: TurnId) -> Result<Vec<ContextInput>> {
-        self.local(session, Selection::Turn(turn))?
-            .turn_inputs(session, turn)
+        Ok(self
+            .local(session, Selection::Turn(turn))?
+            .turn_inputs(session, turn)?
+            .into_iter()
+            .map(|(_, input)| input)
+            .collect())
     }
 
     pub fn turn_input(
@@ -904,10 +986,13 @@ impl SessionRead {
     }
 
     pub fn node(&self, node: NodeRef) -> Result<Node> {
-        self.local(node.session_id, Selection::Node(node.node))?
+        let mut content = self
+            .local(node.session_id, Selection::Node(node.node))?
             .nodes
             .remove(&(node.session_id, node.node))
-            .ok_or_else(|| missing("node", node.node.0))
+            .ok_or_else(|| missing("node", node.node.0))?;
+        self.load_subcalls(&mut content)?;
+        Ok(content)
     }
 
     /// 按身份键前缀做一次有序范围读取，最多返回 `limit` 个；只读键，不读记录值，也不扫描无关会话。
@@ -1184,8 +1269,15 @@ impl SessionRead {
     }
 
     pub fn turn_detail(&self, session: SessionId, turn: TurnId) -> Result<TurnDetail> {
-        self.local(session, Selection::Turn(turn))?
-            .turn_detail(session, turn)
+        let mut records = self.local(session, Selection::Turn(turn))?;
+        for node in records
+            .nodes
+            .values_mut()
+            .filter(|n| n.turn_id() == Some(turn))
+        {
+            self.load_subcalls(node)?;
+        }
+        records.turn_detail(session, turn)
     }
 
     /// 路径二：沿 `Root -> position` 归约有效模型上下文（全程不读取 `blobs` 表）。
@@ -1194,7 +1286,7 @@ impl SessionRead {
         session: SessionId,
         position: NodeId,
     ) -> Result<EffectiveContext> {
-        self.effective_context_with_pending(session, position, &[])
+        self.resolve_context(session, position, None)
     }
 
     /// 路径二：沿 `Root -> position` 并在末尾追加待提交 `pending` 输入后归约有效模型上下文（全程不读取 `blobs` 表）。
@@ -1202,13 +1294,26 @@ impl SessionRead {
         &self,
         session: SessionId,
         position: NodeId,
+        accepted_at: Timestamp,
+        timezone: &InputTimeZone,
         pending: &[ContextInput],
+    ) -> Result<EffectiveContext> {
+        self.resolve_context(
+            session,
+            position,
+            (!pending.is_empty()).then_some((accepted_at, timezone, pending)),
+        )
+    }
+
+    fn resolve_context(
+        &self,
+        session: SessionId,
+        position: NodeId,
+        pending: Option<(Timestamp, &InputTimeZone, &[ContextInput])>,
     ) -> Result<EffectiveContext> {
         self.find_session(session)?
             .ok_or_else(|| missing("session", session))?;
-        let next_pending_id = if pending.is_empty() {
-            None
-        } else {
+        let pending = if let Some((accepted_at, timezone, inputs)) = pending {
             let table = self.tx.open_table(NODES).map_err(table_error)?;
             let tip = table
                 .range(
@@ -1221,13 +1326,20 @@ impl SessionRead {
                 .transpose()?
                 .map(|(_, node_id)| node_id)
                 .ok_or_else(|| corrupt("nodes", &format!("{session}/0"), "missing root node"))?;
-            Some(next_sequence(tip.0, "node").map(NodeId)?)
+            Some((
+                NodeId(next_sequence(tip.0, "node")?),
+                accepted_at,
+                timezone,
+                inputs,
+            ))
+        } else {
+            None
         };
         if self.find_node(session, position)?.is_none() {
             return Err(missing("node", position.0));
         }
-        resolve_path_with_loader(session, position, next_pending_id, pending, |node_id| {
-            self.find_node(session, node_id)
+        resolve_path_with_loader(session, position, pending, |node_id| {
+            self.path_node(session, node_id).map(Some)
         })
     }
 
@@ -1244,8 +1356,8 @@ impl SessionRead {
         if self.find_node(session, pos)?.is_none() {
             return Err(missing("node", pos.0));
         }
-        let effective = resolve_path_with_loader(session, pos, None, &[], |node_id| {
-            self.find_node(session, node_id)
+        let effective = resolve_path_with_loader(session, pos, None, |node_id| {
+            self.path_node(session, node_id).map(Some)
         })?;
         Ok((pos, effective.inspect()))
     }
@@ -1296,16 +1408,21 @@ impl SessionRead {
     pub fn entry(&self, node: NodeRef) -> Result<ConversationEntry> {
         self.find_session(node.session_id)?
             .ok_or_else(|| missing("session", node.session_id))?;
-        let content = self
+        let mut content = self
             .find_node(node.session_id, node.node)?
             .ok_or_else(|| missing("node", node.node.0))?;
+        self.load_subcalls(&mut content)?;
         match content {
             Node::Root => Err(invalid("node", "root has no conversation entry")),
             Node::Input {
-                accepted_at, input, ..
+                accepted_at,
+                timezone,
+                input,
+                ..
             } => Ok(ConversationEntry::Input {
                 node: node.node,
                 accepted_at,
+                timezone,
                 input,
             }),
             Node::ContextOp {
@@ -1354,6 +1471,14 @@ impl SessionRead {
         }
     }
 
+    fn load_subcalls(&self, node: &mut Node) -> Result<()> {
+        if matches!(node, Node::Step { slots, .. } if !slots.is_empty()) {
+            let table = self.tx.open_table(SUBCALLS).map_err(table_error)?;
+            attach_path(&self.path, subcalls::load(&table, node))?;
+        }
+        Ok(())
+    }
+
     fn find_node(&self, session: SessionId, node: NodeId) -> Result<Option<Node>> {
         self.tx
             .open_table(NODES)
@@ -1365,13 +1490,15 @@ impl SessionRead {
 
     /// 只解码指定路径节点；缺失表示已有路径损坏，不装载整轮配置。
     pub fn path_node(&self, session: SessionId, node: NodeId) -> Result<Node> {
-        self.find_node(session, node)?.ok_or_else(|| {
+        let mut content = self.find_node(session, node)?.ok_or_else(|| {
             corrupt(
                 "nodes",
                 &format!("{}/{}", session, node.0),
                 "missing path node",
             )
-        })
+        })?;
+        self.load_subcalls(&mut content)?;
+        Ok(content)
     }
 
     /// 经 TurnId 索引定位本会话的 `Step 0`，索引缺失或归属不符时报损坏。

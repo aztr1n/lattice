@@ -8,6 +8,37 @@ use lattice_server::{RunTurnRequest, SessionApi, TurnAcceptance, TurnCompletion,
 use lattice_session::store::{EffectiveProfile, PublicTurnOutcome, SessionSettings, SessionStore};
 use std::sync::Arc;
 
+struct EmptyTools;
+
+#[async_trait::async_trait]
+impl lattice_server::ToolExecutor for EmptyTools {
+    async fn open_turn(
+        &self,
+        _: lattice_conversation::SessionId,
+        _: &[String],
+    ) -> Result<Box<dyn lattice_server::TurnTools>, lattice_server::ApiError> {
+        Ok(Box::new(Self))
+    }
+}
+
+#[async_trait::async_trait]
+impl lattice_server::TurnTools for EmptyTools {
+    fn specs(&self) -> &[lattice_server::ToolSpec] {
+        &[]
+    }
+    async fn execute(
+        &self,
+        _: lattice_session::store::StartedInvocation,
+        _: &str,
+        _: serde_json::Value,
+        _: lattice_server::Subcalls,
+        _: Arc<std::sync::atomic::AtomicBool>,
+        _: tokio::time::Instant,
+    ) -> lattice_conversation::ToolOutcome {
+        unreachable!("空目录没有可执行的工具")
+    }
+}
+
 #[tokio::test]
 async fn first_acceptance_reopen_preserves_identity_without_observers_or_configuration() {
     let state = tempfile::tempdir().unwrap();
@@ -46,6 +77,7 @@ async fn first_acceptance_reopen_preserves_identity_without_observers_or_configu
     let root = lattice_server::LocalWorkspaceRoot::from_path(project.path()).unwrap();
     let session_id = new_session_id();
     let settings = SessionSettings {
+        node_names: vec![],
         profile: EffectiveProfile {
             agent_name: loaded_profile.profile.agent.name,
             description: loaded_profile.profile.agent.description,
@@ -75,12 +107,13 @@ async fn first_acceptance_reopen_preserves_identity_without_observers_or_configu
                 lattice_session::store::TurnInput::text(" original \n".into())
                     .expect("构造测试输入"),
             )],
+            timezone: None,
         },
         session_id,
         expected_settings: None,
         expected_position: None,
         cancel_flag: None,
-        tools: None,
+        tools: Arc::new(EmptyTools),
         test_llm: Some((
             llm.clone(),
             lattice_session::store::AttemptProtocol::ChatCompletions,

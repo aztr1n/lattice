@@ -4,6 +4,7 @@
 use super::{observer::ObserverSink, types::*};
 use lattice_agent::LlmClient;
 use lattice_agent::testing::FakeStreamingLlmClient;
+use lattice_conversation::ToolOutcome;
 use lattice_llm::TokenUsage;
 use lattice_llm::testing::ScriptEvent;
 use lattice_session::store::SessionStore;
@@ -35,15 +36,12 @@ pub(super) fn happy_events() -> Vec<ScriptEvent> {
         },
     ]
 }
-struct StaticTestTools {
+pub(super) struct StaticTestTools {
     specs: Vec<crate::ToolSpec>,
 }
 
 impl StaticTestTools {
-    fn from_names(names: &[&str]) -> Arc<dyn crate::ToolExecutor> {
-        if names.is_empty() {
-            return Arc::new(crate::turn::NoTools);
-        }
+    pub(super) fn from_names(names: &[&str]) -> Arc<dyn crate::ToolExecutor> {
         Arc::new(Self {
             specs: names
                 .iter()
@@ -63,7 +61,7 @@ impl crate::ToolExecutor for StaticTestTools {
     async fn open_turn(
         &self,
         _session_id: lattice_conversation::SessionId,
-        _workspace: &crate::LocalWorkspaceRoot,
+        _node_names: &[String],
     ) -> crate::session::Result<Box<dyn crate::TurnTools>> {
         Ok(Box::new(Self {
             specs: self.specs.clone(),
@@ -82,10 +80,11 @@ impl crate::TurnTools for StaticTestTools {
         _started: lattice_session::store::StartedInvocation,
         name: &str,
         _arguments: serde_json::Value,
+        _subcalls: crate::Subcalls,
         _cancel: Arc<std::sync::atomic::AtomicBool>,
         _deadline: tokio::time::Instant,
-    ) -> crate::ToolOutcome {
-        crate::ToolOutcome::Succeeded(serde_json::json!({ "tool": name, "ok": true }))
+    ) -> ToolOutcome {
+        ToolOutcome::Succeeded(serde_json::json!({ "tool": name, "ok": true }))
     }
 }
 
@@ -114,6 +113,7 @@ pub(super) fn setup_fixture(llm: Arc<dyn LlmClient>, enabled_tools: &[&str]) -> 
     let session_id = lattice_local::new_session_id();
     let turn_profile = crate::profile::TurnProfile::from_loaded(&loaded_profile);
     let settings = lattice_session::store::SessionSettings {
+        node_names: vec![],
         profile: turn_profile.effective,
         system_prompt: turn_profile.system_prompt,
         model: loaded_profile.profile.agent.model,
@@ -135,12 +135,13 @@ pub(super) fn setup_fixture(llm: Arc<dyn LlmClient>, enabled_tools: &[&str]) -> 
                 cli,
                 lattice_session::store::TurnInput::text("hello".into()).expect("构造测试输入"),
             )],
+            timezone: None,
         },
         session_id,
         expected_settings: None,
         expected_position: None,
         cancel_flag: None,
-        tools: Some(StaticTestTools::from_names(enabled_tools)),
+        tools: StaticTestTools::from_names(enabled_tools),
         test_llm: Some((
             llm,
             lattice_session::store::AttemptProtocol::ChatCompletions,

@@ -3,6 +3,7 @@
 
 use super::*;
 use lattice_local::{LocalClient, new_session_id, new_turn_id};
+use std::os::unix::fs::PermissionsExt;
 
 async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(10), future)
@@ -25,7 +26,6 @@ async fn backend() -> (
         Some(dir.path().into()),
         "test-build".to_owned(),
         vec![include_bytes!("test_root.der").to_vec()],
-        Arc::new(crate::turn::NoTools),
     );
     let server = backend.clone();
     let task = tokio::spawn(async move {
@@ -81,13 +81,72 @@ fn canonical_dir(path: &std::path::Path) -> std::path::PathBuf {
         .to_path_buf()
 }
 
-fn write_agent(project: &std::path::Path, name: &str, body: &str) {
-    let path = project
-        .join(".lattice/agents")
-        .join(name)
-        .join("agent.toml");
+fn write_modeless_agent(project: &std::path::Path) -> AgentName {
+    let path = project.join(".lattice/agents/modeless/agent.toml");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, body).unwrap();
+    std::fs::write(
+        path,
+        "schema_version = 1\n[agent]\nname = 'modeless'\n[prompt]\nsystem = 'no default model'\n",
+    )
+    .unwrap();
+    AgentName::parse("modeless").unwrap()
+}
+
+#[tokio::test]
+async fn configure_sorts_node_names_and_preserves_them_on_rejection() {
+    let (dir, backend, client, task) = backend().await;
+    let sid = new_session_id();
+    let workspace = canonical_dir(dir.path());
+    let created = client
+        .configure(ConfigureRequest {
+            session: ConfigureSession::New(sid),
+            workspace: workspace.clone(),
+            agent: Some(write_modeless_agent(dir.path())),
+            model: None,
+            effort: None,
+            node_names: Some(vec!["notes".into(), "lancet".into()]),
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.head.node_names, ["lancet", "notes"]);
+    let nodes_path = dir.path().join(".lattice/nodes.toml");
+    for (config, node_names, expected) in [
+        ("default = ['notes']", None, vec!["notes"]),
+        ("损坏", Some(vec![]), vec![]),
+    ] {
+        std::fs::write(&nodes_path, config).unwrap();
+        std::fs::set_permissions(&nodes_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let reply = client
+            .configure(ConfigureRequest {
+                session: ConfigureSession::New(new_session_id()),
+                workspace: workspace.clone(),
+                agent: Some(AgentName::parse("modeless").unwrap()),
+                model: None,
+                effort: None,
+                node_names,
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.head.node_names, expected);
+    }
+
+    let error = client
+        .configure(ConfigureRequest {
+            session: ConfigureSession::Existing(sid),
+            workspace,
+            agent: None,
+            model: None,
+            effort: None,
+            node_names: Some(vec!["bad-name".into()]),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, LocalErrorKind::BadRequest);
+    assert_eq!(
+        client.session_head(sid).await.unwrap().node_names,
+        ["lancet", "notes"]
+    );
+    finish(&backend, task).await;
 }
 
 #[tokio::test]
@@ -105,6 +164,7 @@ async fn configure_new_existing_session_returns_session_exists() {
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("首次 configure(New) 应成功创建草稿会话");
@@ -118,6 +178,7 @@ async fn configure_new_existing_session_returns_session_exists() {
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect_err("重复 configure(New) 应被拒绝");
@@ -149,6 +210,7 @@ async fn configure_existing_rejects_binding_mismatch() {
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("创建会话应成功");
@@ -160,6 +222,7 @@ async fn configure_existing_rejects_binding_mismatch() {
             agent: None,
             model: Some(ModelRef::parse("local/other").unwrap()),
             effort: None,
+            node_names: None,
         })
         .await
         .expect_err("跨工作区 configure(Existing) 应返回绑定不一致");
@@ -190,6 +253,7 @@ async fn configure_during_running_turn_returns_busy() {
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("创建会话应成功");
@@ -217,6 +281,7 @@ async fn configure_during_running_turn_returns_busy() {
             agent: None,
             model: Some(ModelRef::parse("local/next").unwrap()),
             effort: None,
+            node_names: None,
         })
         .await
         .expect_err("一轮执行期间 configure 必须返回 Busy");
@@ -247,6 +312,7 @@ async fn configure_pushes_updated_head_to_multiple_watchers() {
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("创建草稿会话应成功");
@@ -270,6 +336,7 @@ async fn configure_pushes_updated_head_to_multiple_watchers() {
             agent: None,
             model: Some(ModelRef::parse("local/updated-model").unwrap()),
             effort: None,
+            node_names: None,
         })
         .await
         .expect("更新会话模型应成功");
@@ -316,6 +383,7 @@ async fn configure_succeeds_without_credentials_while_submit_rejects_missing_cre
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("缺少凭据时 configure 仍应成功写入会话设置");
@@ -373,6 +441,7 @@ async fn submit_with_mismatched_expected_settings_returns_settings_changed_disti
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("创建会话应成功");
@@ -384,6 +453,7 @@ async fn submit_with_mismatched_expected_settings_returns_settings_changed_disti
             agent: None,
             model: Some(ModelRef::parse("local/second-model").unwrap()),
             effort: None,
+            node_names: None,
         })
         .await
         .expect("更新会话模型应成功");
@@ -459,11 +529,6 @@ async fn submit_with_empty_settings_model_returns_configuration_rejection() {
     let (dir, backend, client, task) = backend().await;
     let provider = tests::Provider::start().await;
     super::super::tests::configure(dir.path(), &provider.endpoint);
-    write_agent(
-        dir.path(),
-        "modeless",
-        "schema_version = 1\n[agent]\nname = 'modeless'\n[prompt]\nsystem = 'no default model'\n",
-    );
     let workspace = canonical_dir(dir.path());
     let sid = new_session_id();
 
@@ -471,9 +536,10 @@ async fn submit_with_empty_settings_model_returns_configuration_rejection() {
         .configure(ConfigureRequest {
             session: ConfigureSession::New(sid),
             workspace: workspace.clone(),
-            agent: Some(AgentName::parse("modeless").unwrap()),
+            agent: Some(write_modeless_agent(dir.path())),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("未配置默认模型的 agent 仍可创建草稿会话");
@@ -518,10 +584,14 @@ pub(super) async fn seed_draft(
     let loaded = crate::profile::load_for_turn(&agent_name, &root, &directory).unwrap();
     let auth = lattice_llm::auth::AuthStore::new(directory.clone());
     let (settings, _) = crate::configure::resolve_settings(
-        crate::configure::SettingsBase::Agent(crate::configure::LoadedAgent {
-            profile: crate::profile::TurnProfile::from_loaded(&loaded),
-            source_path: loaded.path,
-        }),
+        crate::configure::SettingsBase::Agent(
+            crate::configure::LoadedAgent {
+                profile: crate::profile::TurnProfile::from_loaded(&loaded),
+                source_path: loaded.path,
+            },
+            vec![],
+        ),
+        None,
         None,
         None,
         Some(&auth),
@@ -554,6 +624,7 @@ async fn cleanup_drafts_after_configure_new_respects_expiry_update_and_outcome()
             agent: None,
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect_err("缺少 agent 的 configure(New) 应被拒绝");
@@ -598,6 +669,7 @@ async fn cleanup_drafts_after_configure_new_respects_expiry_update_and_outcome()
             agent: None,
             model: Some(ModelRef::parse("local/updated-model").unwrap()),
             effort: None,
+            node_names: None,
         })
         .await
         .expect("configure(Existing) 更新草稿设置应成功");
@@ -616,6 +688,7 @@ async fn cleanup_drafts_after_configure_new_respects_expiry_update_and_outcome()
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("configure(New) 应成功");
@@ -655,6 +728,7 @@ async fn cleanup_drafts_after_configure_new_respects_expiry_update_and_outcome()
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect_err("已存在会话的 configure(New) 应返回冲突");
@@ -686,6 +760,7 @@ async fn cleanup_drafts_after_configure_new_respects_expiry_update_and_outcome()
             agent: None,
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect_err("缺少 agent 的 configure(New) 应被拒绝");
@@ -734,6 +809,7 @@ async fn cleanup_drafts_skips_watched_draft_until_watch_disconnects() {
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("首次触发 configure(New) 应成功");
@@ -755,6 +831,7 @@ async fn cleanup_drafts_skips_watched_draft_until_watch_disconnects() {
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("watch 断开后再次 configure(New) 应成功");
@@ -833,6 +910,7 @@ async fn cleanup_drafts_skips_when_session_slot_or_execution_lock_is_busy() {
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("占槽与占锁期间 configure(New) 应成功返回");
@@ -867,6 +945,7 @@ async fn cleanup_drafts_skips_when_session_slot_or_execution_lock_is_busy() {
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("释放锁后再次 configure(New) 应成功");
@@ -914,6 +993,7 @@ async fn cleanup_drafts_and_watch_registration_serialize_in_both_orders() {
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("触发第一次清理的 configure(New) 应成功");
@@ -964,6 +1044,7 @@ async fn cleanup_drafts_and_watch_registration_serialize_in_both_orders() {
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("触发第二次清理的 configure(New) 应成功");
@@ -1023,6 +1104,7 @@ async fn cleanup_drafts_keeps_session_accepted_between_scan_and_delete() {
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .expect("触发清理的 configure(New) 应成功");
@@ -1084,6 +1166,7 @@ async fn configure_rejection_redacts_known_secrets_with_quotes_and_backslashes()
                 agent: Some(AgentName::parse("local-test").unwrap()),
                 model: Some(model),
                 effort: Some(Effort::High),
+                node_names: None,
             })
             .await
             .expect_err("不支持的档位应返回配置拒绝");

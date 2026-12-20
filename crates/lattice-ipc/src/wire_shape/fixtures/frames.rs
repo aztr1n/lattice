@@ -20,10 +20,11 @@ use super::{
     non_utf8_workspace_path, provider_openai,
     session::{
         channel_cli, channel_tui, context_inspection_full, context_inspection_minimal,
-        sample_context_op_entry, scenario_cancelled, scenario_indeterminate_no_result,
-        scenario_orphan_executing, scenario_orphan_requesting, scenario_orphan_reserved,
-        scenario_retry_then_success, scenario_success_tool_then_finish, scenario_tool_failed,
-        session_record_at, store_session_list_row_full, store_session_list_row_minimal,
+        sample_context_op_entry, scenario_cancelled, scenario_deadline,
+        scenario_indeterminate_no_result, scenario_orphan_executing, scenario_orphan_requesting,
+        scenario_orphan_reserved, scenario_retry_then_success, scenario_success_tool_then_finish,
+        scenario_tool_failed, session_record_at, store_session_list_row_full,
+        store_session_list_row_minimal,
     },
     session_id_primary, session_id_secondary, settings_version_fixed, ts_created, ts_ended,
     turn_id_1, turn_id_2, utf8_store_path,
@@ -147,6 +148,10 @@ fn local_error_store() -> LocalError {
     }
 }
 
+fn node_names() -> Vec<String> {
+    vec!["lancet".to_owned(), "notes".to_owned()]
+}
+
 fn session_head_full() -> SessionHead {
     SessionHead {
         session_id: session_id_primary(),
@@ -155,6 +160,7 @@ fn session_head_full() -> SessionHead {
         model: Some(model_gpt5()),
         provider: Some(provider_openai()),
         effort: Some(Effort::High),
+        node_names: node_names(),
         settings_version: settings_version_fixed(),
         turn_id: Some(turn_id_2()),
         owner: true,
@@ -172,6 +178,7 @@ fn session_head_minimal() -> SessionHead {
         model: None,
         provider: None,
         effort: None,
+        node_names: Vec::new(),
         settings_version: settings_version_fixed(),
         turn_id: None,
         owner: false,
@@ -188,16 +195,18 @@ fn configure_request_full() -> ConfigureRequest {
         agent: Some(agent_coder()),
         model: Some(model_ref_gpt5()),
         effort: Some(Effort::High),
+        node_names: Some(node_names()),
     }
 }
 
 fn configure_request_minimal() -> ConfigureRequest {
     ConfigureRequest {
-        session: ConfigureSession::New(session_id_primary()),
+        session: ConfigureSession::Existing(session_id_primary()),
         workspace: non_utf8_workspace_path(),
         agent: None,
         model: None,
         effort: None,
+        node_names: None,
     }
 }
 
@@ -237,6 +246,9 @@ fn turn_request_full() -> TurnRequest {
         workspace: non_utf8_workspace_path(),
         trigger_channel: channel_cli(),
         inputs: vec![turn_input_item_full(), turn_input_item_minimal()],
+        timezone: Some(crate::CallerTimeZone::user(
+            crate::IanaTimeZone::parse("Asia/Shanghai").unwrap(),
+        )),
         expected_settings: Some(settings_version_fixed()),
         expected_position: Some(NodeId(2)),
     }
@@ -269,6 +281,9 @@ fn feed_request_full() -> FeedRequest {
                 image: b"\x89PNG\r\n\x1a\n".to_vec(),
             },
         ],
+        timezone: Some(crate::CallerTimeZone::client(
+            crate::IanaTimeZone::parse("America/New_York").unwrap(),
+        )),
         expected_position: Some(NodeId(3)),
     }
 }
@@ -281,6 +296,7 @@ fn feed_request_minimal() -> FeedRequest {
         parts: vec![UserInputPart::Text {
             text: "先记录一条观察结论".to_owned(),
         }],
+        timezone: None,
         expected_position: None,
     }
 }
@@ -354,6 +370,7 @@ pub(super) fn register(book: &mut CaseBook) {
     let retried = scenario_retry_then_success();
     let tool_failed = scenario_tool_failed();
     let cancelled = scenario_cancelled();
+    let deadline = scenario_deadline();
     let orphan_reserved = scenario_orphan_reserved();
     let orphan_requesting = scenario_orphan_requesting();
     let orphan_executing = scenario_orphan_executing();
@@ -1156,6 +1173,13 @@ pub(super) fn register(book: &mut CaseBook) {
         &configure_request_full(),
         &configure_request_minimal(),
     );
+    book.insert(
+        "fragment/configure_request/empty_node_names",
+        &ConfigureRequest {
+            node_names: Some(Vec::new()),
+            ..configure_request_minimal()
+        },
+    );
 
     // EffortAdjustment 仅在 `from != to` 时出现，不存在两者同为 None 的真实状态。
     book.insert("fragment/effort_adjustment/full", &effort_adjustment_full);
@@ -1214,6 +1238,7 @@ pub(super) fn register(book: &mut CaseBook) {
         ("retry_then_success", &retried),
         ("tool_failed", &tool_failed),
         ("cancelled", &cancelled),
+        ("deadline", &deadline),
         ("orphan_reserved", &orphan_reserved),
         ("orphan_requesting", &orphan_requesting),
         ("orphan_executing", &orphan_executing),
@@ -1274,6 +1299,12 @@ pub(super) fn register(book: &mut CaseBook) {
         "frame/response/view/entry_step_tool_failed",
         &Response::View(ViewUpdate::Entry {
             entry: Box::new(tool_failed.entries[1].clone()),
+        }),
+    );
+    book.insert(
+        "frame/response/view/entry_step_deadline",
+        &Response::View(ViewUpdate::Entry {
+            entry: Box::new(deadline.entries[1].clone()),
         }),
     );
     book.insert(

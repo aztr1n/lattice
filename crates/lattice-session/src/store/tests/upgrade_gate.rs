@@ -13,6 +13,7 @@ pub(super) fn populate_fixture_store(db: &SessionStore) {
     let ts = |seconds| now() + chrono::Duration::seconds(seconds);
     let lock = db.try_lock_session(sid(1)).unwrap();
     let mut settings = SessionSettings {
+        node_names: vec!["local".into()],
         profile: EffectiveProfile {
             agent_name: agent("alpha"),
             description: Some("会话一专用代理".into()),
@@ -37,6 +38,11 @@ pub(super) fn populate_fixture_store(db: &SessionStore) {
     input.config = cfg.clone();
     input.settings_version = settings.version().unwrap();
     input.accepted_at = ts(10);
+    input.timezone = InputTimeZone::new(
+        IanaTimeZone::parse("Asia/Shanghai").unwrap(),
+        TimeZoneSource::User,
+    )
+    .unwrap();
     input.inputs = vec![(
         channel("ipc"),
         TurnInput::new(vec![
@@ -58,7 +64,31 @@ pub(super) fn populate_fixture_store(db: &SessionStore) {
     let calls = db
         .register_calls(&lock, reply(key(tid(1), 0, 0), 1), &[iid(1)], ts(30))
         .unwrap();
-    finish(db, &lock, &calls.bindings[0], ok_reply());
+    db.start_invocation(&lock, &calls.bindings[0], ts(31))
+        .unwrap();
+    let ordinal = db
+        .dispatch_subcall(&lock, iid(1), dispatch(), ts(32))
+        .unwrap();
+    db.settle_subcall(
+        &lock,
+        iid(1),
+        ordinal,
+        lattice_conversation::SubcallOutcome::Succeeded {
+            content_bytes: Some(12),
+        },
+        lattice_conversation::SubcallEffects::Complete { entries: vec![] },
+        ts(33),
+    )
+    .unwrap();
+    db.finish_invocation(
+        &lock,
+        TerminalInput {
+            invocation_id: iid(1),
+            terminal: terminal(&calls.bindings[0], ok_reply()),
+        },
+        ts(40),
+    )
+    .unwrap();
     db.close_step(
         &lock,
         CloseStep::Continue {
@@ -98,6 +128,11 @@ pub(super) fn populate_fixture_store(db: &SessionStore) {
             channel: channel("cli"),
             input: TurnInput::text("另一条分支".into()).unwrap(),
             accepted_at: ts(110),
+            timezone: InputTimeZone::new(
+                IanaTimeZone::parse("America/New_York").unwrap(),
+                TimeZoneSource::Client,
+            )
+            .unwrap(),
             expected_position: None,
         },
     )
@@ -109,7 +144,7 @@ pub(super) fn populate_fixture_store(db: &SessionStore) {
             turn_id: tid(2),
             project_path: project(1),
             trigger_channel: channel("cli"),
-            config: cfg,
+            config: cfg.clone(),
             accepted_at: ts(120),
             settings_version: settings.version().unwrap(),
             expected_position: None,
@@ -124,10 +159,74 @@ pub(super) fn populate_fixture_store(db: &SessionStore) {
         ts(140),
     )
     .unwrap();
-    db.rewind(&lock, NodeId(4), &project(1), ts(150)).unwrap();
+    for (turn_id, texts) in [
+        (tid(3), vec![Some("断流前已收到的部分正文"), None]),
+        (tid(4), vec![Some("用户取消前输出的正文")]),
+    ] {
+        let mut input = accept(sid(1), turn_id);
+        input.config = cfg.clone();
+        input.settings_version = settings.version().unwrap();
+        db.accept_turn(&lock, input).unwrap();
+        for (index, text) in texts.iter().enumerate() {
+            let key = key(turn_id, 0, index as u32);
+            db.start_request(&lock, key, origin(), ts(141 + index as i64))
+                .unwrap();
+            let cause = if turn_id == tid(3) {
+                StopCause::ProviderError { retryable: true }
+            } else {
+                StopCause::Cancelled
+            };
+            let mut stop = stopped(key, cause);
+            stop.partial_text = text.map(str::to_owned);
+            db.stop_attempt(&lock, stop, ts(144 + index as i64))
+                .unwrap();
+        }
+        if turn_id == tid(3) {
+            let key = key(turn_id, 0, texts.len() as u32);
+            db.start_request(&lock, key, origin(), ts(147)).unwrap();
+            db.close_step(&lock, CloseStep::Finish(Box::new(reply(key, 0))), ts(148))
+                .unwrap();
+        }
+    }
+    for (n, at, outcome, stop) in [
+        (5, ts(150), ToolOutcome::Cancelled, DispatchStop::Cancelled),
+        (6, ts(160), ToolOutcome::Deadline, DispatchStop::Deadline),
+    ] {
+        let turn = tid(n);
+        let mut input = accept(sid(1), turn);
+        input.config = cfg.clone();
+        input.settings_version = settings.version().unwrap();
+        input.accepted_at = at;
+        db.accept_turn(&lock, input).unwrap();
+        let request = key(turn, 0, 0);
+        db.start_request(&lock, request, origin(), at).unwrap();
+        let calls = db
+            .register_calls(&lock, reply(request, 1), &[iid(n)], at)
+            .unwrap();
+        db.start_invocation(&lock, &calls.bindings[0], at).unwrap();
+        db.finish_invocation(
+            &lock,
+            TerminalInput {
+                invocation_id: iid(n),
+                terminal: terminal(&calls.bindings[0], outcome),
+            },
+            at,
+        )
+        .unwrap();
+        db.close_step(
+            &lock,
+            CloseStep::StopExecuting {
+                key: calls.key,
+                stop,
+            },
+            at,
+        )
+        .unwrap();
+    }
+    db.rewind(&lock, NodeId(4), &project(1), ts(170)).unwrap();
     settings.effort = Some(Effort::Low);
     settings.system_prompt = Some("更新后的会话设置提示".into());
-    db.update_settings(&lock, &project(1), settings, ts(160))
+    db.update_settings(&lock, &project(1), settings, ts(180))
         .unwrap();
 
     let second = db.try_lock_session(sid(2)).unwrap();
@@ -135,6 +234,7 @@ pub(super) fn populate_fixture_store(db: &SessionStore) {
         &second,
         project(2),
         SessionSettings {
+            node_names: vec![],
             profile: EffectiveProfile {
                 agent_name: agent("beta"),
                 description: Some("第二会话草稿代理".into()),
@@ -147,7 +247,7 @@ pub(super) fn populate_fixture_store(db: &SessionStore) {
             model: Some(ModelRef::new(provider("openai"), model("model-beta"))),
             effort: Some(Effort::Low),
         },
-        ts(170),
+        ts(190),
     )
     .unwrap();
 }
@@ -169,7 +269,7 @@ struct SessionProjection {
 #[derive(Serialize)]
 struct NodeProjection {
     id: NodeId,
-    node: Node,
+    node: Value,
 }
 
 #[derive(Serialize)]
@@ -183,6 +283,17 @@ struct TurnProjection {
 pub(super) struct BlobProjection {
     sha256: String,
     pub(super) bytes_hex: String,
+}
+
+// 夹具比较完整逻辑记录，包含从独立表读回的子调用。
+pub(super) fn project_node(node: &Node) -> Value {
+    let mut value = json!(node);
+    if let Node::Step { slots, .. } = node {
+        for (index, slot) in slots.iter().enumerate() {
+            value["slots"][index]["subcalls"] = json!(slot.subcalls);
+        }
+    }
+    value
 }
 
 pub(super) fn project_store(db: &SessionStore) -> StoreProjection {
@@ -232,7 +343,10 @@ pub(super) fn project_store(db: &SessionStore) -> StoreProjection {
                 }
                 Node::Root | Node::Step { .. } => {}
             }
-            nodes.push(NodeProjection { id, node });
+            nodes.push(NodeProjection {
+                id,
+                node: project_node(&node),
+            });
             if let Some(start) = row.turn_start {
                 let turn_id = start.turn_id;
                 turns.push(TurnProjection {

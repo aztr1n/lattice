@@ -18,10 +18,11 @@
 ## 架构
 
 - [宿主平台](architecture/platform.md)：Linux 宿主支持范围。
-- [Crate 职责与依赖边界](architecture/crates.md)：`lattice-ipc`、`lattice-local`、`lattice-server`、`lattice-im`、`lattice-redact` 与 `lattice-daemon` 的职责切分、展示类型转换、直接依赖、独占消费与普通闭包依赖门禁及线上形状快照门禁。
+- [Crate 职责与依赖边界](architecture/crates.md)：`lattice-cxp`、`lattice-cxp-gateway`、`lattice-act`、`lattice-ipc`、`lattice-local`、`lattice-server`、`lattice-im`、`lattice-redact` 与 `lattice-daemon` 的职责切分、展示类型转换、直接依赖、独占消费与普通闭包依赖门禁及线上形状快照门禁。
 - [文本脱敏与诊断规整](architecture/sanitization.md)：统一文本脱敏引擎 `lattice-redact` 的已知凭据单遍重叠区间并集替换、7 条确定性 JSON 安全形状规则、单行截断规整与各消费侧策略。
 - [私有存储与持久化](architecture/storage.md)：全局 redb 会话库、IM 台账、后台单例、锁序与持久性边界。
 - [会话与 Turn](architecture/session/README.md)：会话树、Step/Turn 与调用槽位、显式配置、会话设置与草稿会话、提交、会话视图与按轮分页、退回分叉及执行者消失后的结局。
+- [上下文交换协议](architecture/cxp/README.md)：CXP 节点与调用方的线格式、目录校验、操作调用、回执与对账，[CXP 网关](architecture/cxp/gateway.md)的默认名单与开轮核对，以及 `lattice-act` 的说明渲染、脚本执行和进程约束。
 - [模型接入](architecture/llm/README.md)：协议适配器、provider 配置与 features、模型引用与元数据、推理档位、用量与费用估算、凭据、Sign in with ChatGPT 与 Vertex AI OAuth。
 - [TUI 交互与视觉](architecture/tui/README.md)：持久对话与临时文字、输入和后台接线、模型与推理档位的选择、重连与取消、工具显示、键位、布局与配色。
 - [IM 网关](architecture/im.md)：守护进程内置组件托管与两阶段重新挂载、`inotify` 配置重载、`lattice im` 凭据与重载/台账升级命令、Telegram 私聊文本、单图与相册接入、台账相位、版本迁移与并行恢复、思考块与流式草稿、富消息回复与切分。
@@ -55,6 +56,7 @@
 - [ADR 0013](adr/0013-user-image-input.md)：用户图片输入覆盖对话原语（`png`/`jpeg`/`webp`/`gif` 文件头魔数识别、保序 `MessageSemantic::Image` 与单轮上限）、会话库内容寻址 `blobs` 表、`PlannedTurnRequest` 读取前精确帧计长、模型 `input` 输入模态与五种协议同源流式编码、`32 MiB` 本地请求体预算与远端 `HTTP 413` 分离，以及 CLI `--image`、TUI 内联图片与 `/tmp` 私有暂存、Telegram 私聊单图与 `media_group_id` 相册合并输入；TUI 前端排队图片规则由 ADR 0014 移除，打开时全扫 `blobs` 核验由 #441 改为派生表 `blob_meta`（v13）、读时核验字节与 `32 MiB` redb 页缓存上限。
 - [ADR 0014](adr/0014-model-context-domain.md)：引入纯同步零 I/O 领域 crate `lattice-context` 与 `NodeId` 上移，在同一会话树上分离人类 Transcript 与模型上下文双读路径；定义开放来源标识 `Channel`、通用输入 `ContextInput` 与强类型批量编辑 `ContextOp`/`ContextEdit`，拆解 `Node::UserMessage` 为独立 `Node::Input` 与 `Step 0` 的 `TurnStartMeta` 以解耦上下文投喂与 Turn 触发，新增 `expected_position` 乐观位置基线，并前置移除 TUI 前端消息排队功能。
 - [ADR 0015](adr/0015-retain-sessions-across-store-format-upgrades.md)：会话库从格式版本 `11` 起升级时保留旧会话：每次升版登记规范 JSON 层的转换，硬切须维护者批准并显式登记；转换前留副本且只保留最近一份，提交结果不确定时停写、重开后核对；打开仍不迁移，由 `lattice daemon restart` 与 `install` 经用户确认后触发；门禁按转换链核对全部历史夹具的保留语义。
-- [ADR 0017](adr/0017-session-without-workspace.md)：提议中。会话不再绑定工作区：Session 记录删除项目路径，六类请求删除 `workspace`，`binding_mismatch` 删除；agent profile 只读配置目录下的 `agents`，项目内的 `.lattice/agents` 不再读取；会话的工作空间是节点视图，由会话设置、节点报告与子调用记录派生，不另存状态；会话库升版登记转换；修订 ADR 0012 的项目绑定、ADR 0010 的 agents 目录与 ADR 0011 的 IM `workspace` 配置。
+- [ADR 0016](adr/0016-context-exchange-protocol.md)：上下文交换协议 CXP 由本仓库的 `lattice-cxp` 持有，以 lancet 协议的零重放、回执与五种结局为核心，不兼容 MCP，技能经 CXP 节点接入；CXP 节点监听 `~/.lattice/nodes/<名字>.sock`，会话在会话设置的 `node_names` 中保存要用的节点名，新会话的默认名单取自 `~/.lattice/nodes.toml` 的 `default`；`act` 移到 LATTICE，每次由受 seccomp 白名单与分配器上限约束的 `lattice-act` 进程运行 Starlark；子调用先记录再分发，存为 `act` 槽位内的记录，effect 由记录派生并投影给模型；执行器返回的每种结局都写入槽位终态，Cancelled 与 Deadline 成为终态结局；落实 ADR 0009 第 7 节的接回清单与 ADR 0011 第 14 节的 IM 工具规则。
+- [ADR 0017](adr/0017-session-without-workspace.md)：提议中。会话不再绑定工作区：Session 记录删除项目路径，六类请求删除 `workspace`，`binding_mismatch` 删除；agent profile 只读配置目录下的 `agents`，项目内的 `.lattice/agents` 不再读取；会话的工作空间是节点视图，由会话设置、已冻结轮次配置、节点报告与子调用记录派生，不另存状态；会话库升版登记转换；修订 ADR 0012 的项目绑定、ADR 0010 的 agents 目录与 ADR 0011 的工作区解析及 IM `workspace` 配置。
 
 ADR 与合同的分工见[文档写作](governance/writing.md#文档放在哪里)。

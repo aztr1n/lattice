@@ -477,6 +477,7 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
                 name,
                 arguments,
                 state,
+                subcalls,
                 ..
             } => {
                 ensure_assistant_header(
@@ -487,6 +488,9 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
                     content_w,
                 );
                 lines.extend(tool_lines(name, arguments, state, content_w));
+                for call in subcalls {
+                    lines.extend(subcall_lines(call, content_w));
+                }
             }
             Block::Status(status) => {
                 // Dock 暂驻的那一条不在对话记录重复显示；释放或被顶掉后在原本的
@@ -614,6 +618,29 @@ fn hanging(lines: Vec<Line<'static>>, first: Option<Span<'static>>) -> Vec<Line<
         .collect()
 }
 
+fn subcall_lines(call: &crate::app::Subcall, content_w: u16) -> Vec<Line<'static>> {
+    use lattice_local::IncompleteReason;
+    let width = content_w.saturating_sub(2);
+    let mut lines = tool_lines(&call.name, &call.arguments, &call.state, width);
+    let mut detail = |text: &str| {
+        lines.extend(hanging(
+            body(text, width.saturating_sub(2), role_style(Role::DimMeta)),
+            None,
+        ));
+    };
+    for (action, target) in &call.changes {
+        detail(&format!("{action} {target}"));
+    }
+    if let Some(reason) = call.incomplete {
+        detail(match reason {
+            IncompleteReason::Indeterminate => "外部效果未确认",
+            IncompleteReason::Truncated => "外部效果已截断，未列出其余项",
+            IncompleteReason::Unavailable => "外部效果不可用",
+        });
+    }
+    hanging(lines, None)
+}
+
 /// 工具行：`<工具名> <参数> · <状态>`。参数是单行 JSON，按留给它的宽度截断并以 `…` 结尾，
 /// 工具名与状态完整保留；放不下一个字符时省略参数。
 fn tool_lines(
@@ -625,6 +652,8 @@ fn tool_lines(
     let dim = role_style(Role::DimMeta);
     let err = role_style(Role::ToolErr);
     let (marker, suffix) = match state {
+        ToolState::Cancelled => (None, " · 已取消".to_owned()),
+        ToolState::Deadline => (None, " · 已超时".to_owned()),
         ToolState::Running => (None, " · 运行中".to_owned()),
         ToolState::Unknown => (None, " · 观察结果未知".to_owned()),
         ToolState::Unavailable { outcome } => (None, format!(" · {outcome}；结果材料不可用")),
@@ -1001,7 +1030,6 @@ mod tests {
                 level,
                 text: String::new(),
                 closing: Some((turn, outcome)),
-                retry: None,
             };
             assert_eq!(status_role(&status, in_segment), expected);
         }
@@ -1020,6 +1048,7 @@ mod tests {
                     model: None,
                     provider: None,
                     effort: None,
+                    node_names: vec![],
                     settings_version: serde_json::from_value(serde_json::json!("11".repeat(32)))
                         .unwrap(),
                     turn_id: None,
@@ -1081,7 +1110,6 @@ mod tests {
                 level: NoticeLevel::Info,
                 text: "hello".into(),
                 closing: None,
-                retry: None,
             }));
             app.input.set_text("typed");
             let mut terminal = Terminal::new(TestBackend::new(width, height))?;
@@ -1111,7 +1139,6 @@ mod tests {
                             text: "第 3 次请求失败，250 ms 后重试：retrying\npermission denied"
                                 .into(),
                             closing: None,
-                            retry: None,
                         };
                         let entry = app.blocks.identify(Block::Status(status.clone()));
                         app.dock.offer(entry.id, &status);

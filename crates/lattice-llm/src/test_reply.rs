@@ -69,6 +69,7 @@ pub(crate) fn failure(events: &[LlmEvent]) -> Option<String> {
             outcome:
                 ReplyOutcome::Interrupted {
                     reason: crate::ReplyStop::Stream(StreamStop::Provider(failure)),
+                    ..
                 },
             ..
         } => {
@@ -79,6 +80,7 @@ pub(crate) fn failure(events: &[LlmEvent]) -> Option<String> {
             outcome:
                 ReplyOutcome::Interrupted {
                     reason: crate::ReplyStop::Stream(StreamStop::Protocol(error)),
+                    ..
                 },
             ..
         } => Some(error.to_string()),
@@ -139,6 +141,7 @@ pub(crate) fn bind_replay_step(
                 let value = serde_json::json!({"ok": true});
                 let bytes = canonical_json(&value);
                 results.push(StoredToolResult {
+                    subcalls: vec![],
                     invocation_id,
                     name,
                     payload: ResultPayload::Succeeded(SuccessContent::Json {

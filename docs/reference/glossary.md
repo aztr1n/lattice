@@ -4,19 +4,52 @@ status: active
 
 # LATTICE
 
-LATTICE 是以会话为中心的 LLM 运行时，协调层经可注入的 `ToolExecutor` 驱动工具调用槽位；当前版本生产环境默认注入空目录的 `NoTools`，以纯对话运行。
+LATTICE 是以会话为中心的 LLM 运行时，协调层经可注入的 `ToolExecutor` 驱动工具调用槽位。
 本文件是项目唯一的领域术语表，提供简短定义、关键区别与合同入口；完整规则由对应合同维护。
 术语表不批准新语义。
 
 ## 术语
 
 **Local Workspace**:
-会话绑定的规范化项目根目录，其规范路径字节保存在 Session 记录中，并作为 `ToolExecutor::open_turn` 的工作区参数；LATTICE 自身不读写其中的业务文件。
+会话绑定的规范化项目根目录，其规范路径字节保存在 Session 记录中；LATTICE 自身不读写其中的业务文件。
 见[项目绑定](../architecture/storage.md#项目绑定)。
 _Avoid_: Lower, Turn Workspace, guest workspace, authoritative snapshot
 
+**CXP**:
+上下文交换协议（Context Exchange Protocol）。调用方用它读取操作目录、发起和取消调用、查询回执。
+见[上下文交换协议](../architecture/cxp/README.md)。
+_Avoid_: lancet-protocol, MCP, 节点协议
+
+**CXP 节点**:
+经 CXP 提供操作的外部进程。调用方通过节点名连接，以持久的实例身份核对重连目标。
+见[节点名与连接](../architecture/cxp/protocol.md#节点名与连接)。
+_Avoid_: 节点（单独使用时）, lancet-node（泛指时）, MCP server
+
+**CXP 网关**:
+LATTICE 中与 CXP 节点交互的组件，读取默认名单，按轮连接与核对节点，发起操作、取消和回执查询。
+见[CXP 网关](../architecture/cxp/gateway.md)。
+_Avoid_: 网关（单独使用时）
+
+**CXP 挂载**:
+一轮中按名字连接并核对过的一个 CXP 节点，持有该轮冻结的实例身份、结算宽限、目录与当前连接。
+见[开轮](../architecture/cxp/gateway.md#开轮)。
+_Avoid_: 挂载（单独使用时）
+
+**操作**:
+CXP 节点在一种句柄上声明的方法，每次调用作用于该节点授予的一个具名句柄。
+见[目录与形状校验](../architecture/cxp/protocol.md#目录与形状校验)。
+_Avoid_: Tool, API 工具, 接收者
+
+**act**:
+选用 CXP 节点时模型可调用的工具。输入为一段 Starlark 脚本，脚本经挂载对象调用句柄方法，成功时交回返回值和打印内容。
+见[脚本进程](../architecture/cxp/act.md)。
+
+**act 执行器**:
+后台中实现 `ToolExecutor` 的组件，按会话名单准备本轮工具目录，管理脚本进程，记录和分发子调用并交回槽位结局。
+见[`act` 执行器](../architecture/cxp/executor.md)。
+
 **Tool**:
-工具执行器经 `ToolSpec` 为一轮提供的类型化能力，接受事务把本轮 `ToolSpec` 列表冻结为工具目录，模型的一次 Tool call 由注入的 `ToolExecutor` 执行；生产默认注入空目录的 `NoTools`。
+工具执行器经 `ToolSpec` 为一轮提供的类型化能力，接受事务把本轮 `ToolSpec` 列表冻结为工具目录，模型的一次 Tool call 由注入的 `ToolExecutor` 执行。
 见[执行配置冻结](../architecture/session/acceptance.md#执行配置冻结)及[调用槽位](../architecture/session/steps.md#调用槽位)。
 _Avoid_: command, script, plugin, executable, untyped tool string
 
@@ -46,12 +79,12 @@ _Avoid_: commit, message row, mutable slot
 _Avoid_: Git OID, branch name, TurnId
 
 **Channel**:
-输入或上下文操作的来源渠道标签（`lattice_context::Channel`，例如 `cli`、`tui`、`tui/comment`、`im/telegram:<chat_id>`），随 `Input`、`ContextOp` 与 `Step 0` 的 `turn_start.trigger_channel` 持久保存；发往模型时将存活的 `Input` 以 `<lattice-context channel="…">` 包裹，不在前端维护渠道白名单。
+输入或上下文操作的来源渠道标签（`lattice_context::Channel`，例如 `cli`、`tui`、`tui/comment`、`im/telegram:<chat_id>`），随 `Input`、`ContextOp` 与 `Step 0` 的 `turn_start.trigger_channel` 持久保存；发往模型时与[接受时间与时区](../architecture/session/conversation.md#上下文时间与时区)一起标在存活的 `Input` 的 `<lattice-context>` 标签上，不在前端维护渠道白名单。
 见[对话数据与模型投影](../architecture/session/conversation.md#回放与跨-provider-投影)与[ADR 0014](../adr/0014-model-context-domain.md)。
 _Avoid_: client enum, frontend tag, platform prefix
 
 **ContextInput**:
-单条 `Input` 节点承载的规范化用户输入，包含来源 `Channel`、接受时间与非空有序的文本和图片引用片段（`parts`），不绑定 `TurnId` 或模型设置；既可由 `submit` 同事务写入并由 `Step 0` 的 `turn_start.input_nodes` 认领，也可经 `feed` 独立写入而不触发推理。
+单条 `Input` 节点承载的规范化用户输入，随节点保存来源 `Channel`、接受时间、冻结时区及非空有序的文本和图片引用片段（`parts`），不绑定 `TurnId` 或模型设置；既可由 `submit` 同事务写入并由 `Step 0` 的 `turn_start.input_nodes` 认领，也可经 `feed` 独立写入而不触发推理。
 见[会话、Turn 与会话树](../architecture/session/README.md#会话turn-与会话树)与[实现模块与公开操作](../architecture/session/operations.md#实现模块与公开操作)。
 _Avoid_: pending prompt, Turn input owner, message queue entry
 
@@ -61,8 +94,8 @@ _Avoid_: pending prompt, Turn input owner, message queue entry
 _Avoid_: destructive edit, history rewrite, rewind
 
 **有效模型上下文**:
-英文名 Effective model context（`EffectiveContext`）。从会话树根节点到指定位点的父链经 `lattice-context` 顺序归约全部 `Input`、有回复的 `Step` 与 `ContextOp` 后得到的净上下文视图：`project()` 将其投影为发往请求网关的有序消息，`inspect()` 返回客观字节与结构统计快照 `ContextInspection`（不含 `32 MiB` 预算或模型图片模态判定）。
-见[表、读取范围与 rewind](../architecture/session/README.md#表读取范围与-rewind)与[实现模块与公开操作](../architecture/session/operations.md#实现模块与公开操作)。
+英文名 Effective model context（`EffectiveContext`）。从会话树根节点到指定位点的父链经 `lattice-context` 顺序归约全部 `Input`、有完整回复或非空停止正文的 `Step` 与 `ContextOp` 后得到的净上下文视图：一轮的首步与后续步骤分别经 `project_first_step()`、`project_continuation()` 将其投影为发往请求网关的对话，`inspect()` 返回客观字节与结构统计快照 `ContextInspection`（不含 `32 MiB` 预算或模型图片模态判定）。
+见[表、读取范围与 rewind](../architecture/session/README.md#表读取范围与-rewind)、[对话数据与模型投影](../architecture/session/conversation.md#回放与跨-provider-投影)与[实现模块与公开操作](../architecture/session/operations.md#实现模块与公开操作)。
 _Avoid_: raw transcript, view window, token budget cache
 
 **Turn**:
@@ -71,7 +104,7 @@ _Avoid_: raw transcript, view window, token budget cache
 _Avoid_: model attempt, single tool call, terminal lifetime
 
 **Step**:
-一轮中的一个模型步骤，是会话树上的节点：在开始之前预留，记录所属 `turn_id`、步骤序号、各次 provider 请求（尝试）、完整回复、每个工具调用的槽位和结束方式；`Step 0` 另携带 `turn_start` 元数据。只有末端未关闭的 `Step` 会被改写，进入模型请求前受后续 `ContextOp` 归约规则约束。
+一轮中的一个模型步骤，是会话树上的节点：在开始之前预留，记录所属 `turn_id`、步骤序号、各次 provider 请求（尝试，含停止时保存的部分正文）、完整回复、每个工具调用的槽位和结束方式；`Step 0` 另携带 `turn_start` 元数据。只有末端未关闭的 `Step` 会被改写，进入模型请求前受后续 `ContextOp` 归约规则约束。
 见[Step 节点与事务序列](../architecture/session/steps.md#step-节点与事务序列)。
 _Avoid_: model attempt, partial reply, ToolCall without result
 
@@ -106,17 +139,22 @@ _Avoid_: NodeId, provider call ID, InvocationId
 _Avoid_: provider call ID, tool name, PlanKey
 
 **调用槽位**:
-模型回复中一个 ToolCall 在 Step 节点里的持久记录。登记事务为回复中的每个 ToolCall 建立一个槽位、分配 InvocationId 并记录不透明工具身份 `tool_identity` 与规范参数摘要，顺序与回复中的片段顺序一致。它先为该调用将来的 ToolResult 占住位置，故称槽位；之后推进到 `Started`，执行器返回非 `Deadline` 结果时再推进到 `Terminal` 并写入结局与载荷（返回 `Deadline` 时保持 `Started` 并按 `Indeterminate(NoResult)` 读出）。每个阶段都有确定的结论，所以树上不会出现有调用而无结果的节点。槽位归 `lattice-session`，随 Step 节点在同一个会话库事务里写入。
+模型回复中一个 ToolCall 在 Step 节点里的持久记录。登记事务为回复中的每个 ToolCall 建立一个槽位、分配 InvocationId 并记录不透明工具身份 `tool_identity` 与规范参数摘要，顺序与回复中的片段顺序一致。它先为该调用将来的 ToolResult 占住位置，故称槽位；之后推进到 `Started`，执行期间可按序号保存子调用记录，执行器返回时推进到 `Terminal` 并写入结局与载荷。每个阶段都有确定的结论，所以树上不会出现有调用而无结果的节点。槽位归 `lattice-session`，随 Step 节点在同一个会话库事务里写入。
 见[调用槽位](../architecture/session/steps.md#调用槽位)。
 _Avoid_: invocation ledger, `invocations.git`, BindingPlan, provider Tool Call ID as slot identity
 
+**子调用**:
+一次工具调用执行期间发出的一次操作调用。记录按序号保存在所属调用槽位内，经过 `Dispatched` 与 `Settled` 两个阶段，没有自己的 InvocationId。
+见[子调用记录](../architecture/session/steps.md#子调用记录)。
+_Avoid_: 子槽位, 子 Step, 回执 steps
+
 **ToolExecutor**:
-协调层注入的工具执行接缝：接受事务前按会话与工作区打开一次本轮 `TurnTools`，给出冻结进配置表的 `ToolSpec` 列表（名称、描述、规范输入 schema 与不透明 `tool_identity`），并在调用槽位提交为 `Started` 后分发单次执行。协调层不感知底层运行时或策略细节。
+协调层使用的工具执行接口，生产后台使用 `act` 执行器。接受事务前按会话与会话设置中的 `node_names` 打开一次本轮 `TurnTools`，给出冻结进配置表的 `ToolSpec` 列表（名称、描述、规范输入 schema 与不透明 `tool_identity`），并在调用槽位提交为 `Started` 后分发单次执行。`TurnTools::execute` 同时收到该槽位的[子调用提交接口](../architecture/session/steps.md#子调用记录) `Subcalls`。协调层不感知底层运行时或策略细节。
 见[执行配置冻结](../architecture/session/acceptance.md#执行配置冻结)及[实现模块与公开操作](../architecture/session/operations.md#实现模块与公开操作)。
 _Avoid_: LancetRuntime, global mutable tool registry, ambient host executor
 
 **ToolOutcome**:
-`TurnTools::execute` 对单次已 `Started` 调用返回的执行结果：`Succeeded(Value)`、`Failed(ToolError)`、`Cancelled`、`Deadline` 或 `Indeterminate`。除 `Deadline` 直接关闭当前 Step 并令槽位保留 `Started`（读作 `Indeterminate(NoResult)`）外，其余变体由协调层映射为槽位的 `Terminal` 结局与载荷。
+`TurnTools::execute` 对单次已 `Started` 调用返回的执行结果：`Succeeded(Value)`、`Failed(ToolError)`、`Cancelled`、`Deadline` 或 `Indeterminate`。协调层把五种返回都写入槽位终态。
 见[调用槽位](../architecture/session/steps.md#调用槽位)。
 _Avoid_: raw Result string, CepError, untyped exit status
 
@@ -125,13 +163,8 @@ _Avoid_: raw Result string, CepError, untyped exit status
 见[对话与投影边界](../architecture/session/conversation.md#对话与投影边界)及[调用槽位](../architecture/session/steps.md#调用槽位)。
 _Avoid_: CepError, unstructured error string, Cell evidence error
 
-**NoTools**:
-生产后台默认注入的 `ToolExecutor` 空实现：返回空的 `ToolSpec` 列表，使本轮冻结目录为空、发给模型的请求不带工具定义，所有会话按纯对话运行。
-见[执行配置冻结](../architecture/session/acceptance.md#执行配置冻结)。
-_Avoid_: disabled tool flag, runtime plugin fallback
-
 **测试假执行器**:
-仅在显式开启 `test-fake-tools` Cargo feature 且后台启动环境设置 `LATTICE_TEST_TOOLS`（逗号分隔工具名）时启用的确定性 `FakeToolExecutor`；未开启 feature 或未设置该环境变量时仍使用 `NoTools`。它按调用参数中的动作控制成功、超限输出、结构化失败、阻塞取消/超时与不确定结局，专供测试验证协调层多步工具循环。
+仅在显式开启 `test-fake-tools` Cargo feature 且后台启动环境设置 `LATTICE_TEST_TOOLS`（逗号分隔工具名）时启用的确定性 `FakeToolExecutor`。它按调用参数中的动作控制成功、超限输出、结构化失败、阻塞取消/超时与不确定结局，专供测试验证协调层多步工具循环。
 见[验证集与显式 feature](../development/testing.md#验证集与显式-feature)。
 _Avoid_: production fallback tool, mock LLM server
 
@@ -151,7 +184,7 @@ _Avoid_: 内联 base64 节点, 路径引用, 扩展名格式
 _Avoid_: snapshot, event window, subscription cursor, Gap
 
 **对话条目**:
-视图与历史查询交付的扁平会话内容单位（`ConversationEntry`），一个条目对应一个非根节点（`Input`、`ContextOp` 或 `Step`），以 NodeId 标识，同一节点的新值整条替换旧值。`Step` 条目带步骤详情、完整回复投影与重试提示，仅 `Step 0` 顶层携带 `agent_name`（不再携带路径轮次序号或物理 `turn_start` 元数据），本轮最后一步的条目另带 `TurnSummary`。
+视图与历史查询交付的扁平会话内容单位（`ConversationEntry`），一个条目对应一个非根节点（`Input`、`ContextOp` 或 `Step`），以 NodeId 标识，同一节点的新值整条替换旧值。`Step` 条目带步骤详情、完整回复投影与重试提示，仅 `Step 0` 顶层携带 `agent_name`，本轮最后一步的条目另带 `TurnSummary`。
 见[观察与重连](../architecture/session/recovery.md#观察与重连)。
 _Avoid_: TurnEvent, HistoryEntry, per-call item
 
@@ -186,7 +219,7 @@ _Avoid_: thinking budget, reasoning mode, effort string
 _Avoid_: voice 模态, 布尔图片开关, 输出模态
 
 **会话设置**:
-英文名 Session settings。会话保存在会话库中的下一轮配置记录（`SessionSettings`），含有效 profile、内联系统提示、可选的模型与可选推理档位，内容摘要构成设置版本（`SettingsVersion`）；由 `configure` 写入或更新，接受一轮时从中冻结本轮配置。provider 配置与凭据不在会话设置中。
+英文名 Session settings。会话保存在会话库中的下一轮配置记录（`SessionSettings`），含有效 profile、内联系统提示、可选的模型与可选推理档位，以及选用的 CXP 节点名单 `node_names`，内容摘要构成设置版本（`SettingsVersion`）；由 `configure` 写入或更新，接受一轮时从中冻结本轮配置。provider 配置与凭据不在会话设置中。
 见[会话设置](../architecture/session/settings.md#会话设置)。
 _Avoid_: frozen configuration, current agent lookup, session config cache
 

@@ -20,7 +20,7 @@ pub(crate) fn build_request_json(
     origin: &ReplayOrigin,
 ) -> Result<RequestBody, ProjectionError> {
     let projected =
-        request_messages_with_replay(origin, &request.messages, super::ReasoningReplay::None)?;
+        request_messages_with_replay(origin, &request.history, super::ReasoningReplay::None)?;
     let mut body = serde_json::json!({});
 
     let mut config = serde_json::json!({});
@@ -50,7 +50,7 @@ pub(crate) fn build_request_json(
         body["generationConfig"] = serde_json::json!({"thinkingConfig":config});
     }
 
-    if let Some(system) = projected.system {
+    if let Some(system) = &request.system_prompt {
         body["systemInstruction"] = serde_json::json!({
             "parts": [{"text": system}]
         });
@@ -79,7 +79,7 @@ pub(crate) fn build_request_json(
     let serde_json::Value::Object(fields) = body else {
         unreachable!("请求顶层固定为 JSON 对象");
     };
-    Ok(RequestBody::new(fields, "contents", projected.messages))
+    Ok(RequestBody::new(fields, "contents", projected))
 }
 
 /// Build the full Gemini streaming endpoint URL.
@@ -444,7 +444,7 @@ mod tests {
             let mut parser = Parser::new(Protocol::GenerateContent);
             let events = parser.parse_chunk(None, &wire.to_string());
             assert!(matches!(&events[..], [LlmEvent::Finished {
-                outcome: ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::Protocol(error)) }, ..
+                outcome: ReplyOutcome::Interrupted { reason: ReplyStop::Stream(StreamStop::Protocol(error)) , .. }, ..
             }] if error == &expected_error));
             assert!(
                 parser
@@ -622,6 +622,7 @@ mod tests {
             outcome:
                 ReplyOutcome::Interrupted {
                     reason: ReplyStop::Stream(StreamStop::Provider(failure)),
+                    ..
                 },
             report,
         }) = events.last()

@@ -8,7 +8,8 @@
 use lattice_conversation::{
     AttemptInterruption, LimitKind, MAX_ASSISTANT_CONTENT_BYTES, MAX_MODEL_ATTEMPT_BYTES,
     MAX_REASONING_CONTENT_BYTES, MAX_TOOL_CALL_ARGUMENTS_BYTES, MAX_TOOL_CALLS_PER_BATCH,
-    MessageSemantic, NativeMessage, OpaqueProviderState, Protocol, ReplayOrigin, UnboundToolCall,
+    MessageSemantic, NativeMessage, OpaqueProviderState, Protocol, ReplayOrigin, RequestHistory,
+    UnboundToolCall,
 };
 use lattice_llm::protocol::projection::{
     ProjectionError, native_to_wire, project_cross_provider, wire_to_native,
@@ -391,14 +392,14 @@ fn replay_origin_matrix_separates_opaque_state_from_call_ids() {
                 )
             })
             .collect();
-        let history = [ConversationItem::Step(StepContent {
+        let history = RequestHistory::continuation(vec![ConversationItem::Step(StepContent {
             assistant: bound,
             results,
-        })];
+        })])
+        .expect("测试历史应以已完成工具步骤结尾");
         let original_request =
             lattice_llm::protocol::projection::request_messages_to_wire(&original_origin, &history)
-                .unwrap()
-                .messages;
+                .unwrap();
         for target_protocol in protocols {
             for provider in ["test", "other"] {
                 let target = ReplayOrigin {
@@ -471,7 +472,7 @@ fn replay_origin_matrix_separates_opaque_state_from_call_ids() {
                 let encoded =
                     lattice_llm::protocol::projection::request_messages_to_wire(&target, &history);
                 let encoded = encoded.unwrap();
-                let messages = &encoded.messages;
+                let messages = &encoded;
                 let mut expected_assistant = projected_wire.clone();
                 if target_protocol == Protocol::ChatCompletions {
                     expected_assistant
@@ -576,8 +577,7 @@ fn replay_origin_matrix_separates_opaque_state_from_call_ids() {
                         &original_origin,
                         &history
                     )
-                    .unwrap()
-                    .messages,
+                    .unwrap(),
                     original_request
                 );
             }
@@ -631,7 +631,11 @@ fn replay_origin_matrix_separates_opaque_state_from_call_ids() {
                 )
             })
             .collect();
-        let history = [ConversationItem::Step(StepContent { assistant, results })];
+        let history = RequestHistory::continuation(vec![ConversationItem::Step(StepContent {
+            assistant,
+            results,
+        })])
+        .expect("测试历史应以已完成工具步骤结尾");
         let stored = history.clone();
         let original =
             lattice_llm::protocol::projection::request_messages_to_wire(&origin, &history).unwrap();
@@ -657,12 +661,10 @@ fn replay_origin_matrix_separates_opaque_state_from_call_ids() {
         let encoded =
             lattice_llm::protocol::projection::request_messages_to_wire(&target, &history).unwrap();
         let calls: Vec<_> = encoded
-            .messages
             .iter()
             .filter(|item| item["type"] == "function_call")
             .collect();
         let results: Vec<_> = encoded
-            .messages
             .iter()
             .filter(|item| {
                 item["type"]
@@ -689,10 +691,14 @@ fn replay_origin_matrix_separates_opaque_state_from_call_ids() {
         text.parts
             .retain(|part| !matches!(part.semantic, MessageSemantic::ToolCall { .. }));
         let text_before = text.clone();
-        let text_history = [ConversationItem::Step(StepContent {
-            assistant: text.clone().bind_zero_tool().unwrap(),
-            results: vec![],
-        })];
+        let text_history = RequestHistory::first_step(vec![
+            ConversationItem::Step(StepContent {
+                assistant: text.clone().bind_zero_tool().unwrap(),
+                results: vec![],
+            }),
+            user_input(),
+        ])
+        .expect("测试历史应以用户消息结尾");
         let encoded =
             lattice_llm::protocol::projection::request_messages_to_wire(&target, &text_history)
                 .unwrap();
@@ -701,9 +707,14 @@ fn replay_origin_matrix_separates_opaque_state_from_call_ids() {
         } else {
             serde_json::json!({"type":"model_output","content":[{"type":"text","text":"Let me check that for you."}]})
         };
+        let expected_user = if new == Protocol::Responses {
+            serde_json::json!({"role":"user","content":[{"type":"input_text","text":"测试输入"}]})
+        } else {
+            serde_json::json!({"type":"user_input","content":[{"type":"text","text":"测试输入"}]})
+        };
         assert_eq!(
-            encoded.messages,
-            vec![expected],
+            encoded,
+            vec![expected, expected_user],
             "{id}: 文本保留且旧推理和签名不回放"
         );
         assert_eq!(text, text_before);
@@ -1315,9 +1326,21 @@ use lattice_conversation::{
     SuccessContent, canonical_json, tool_content_digest,
 };
 
+/// 请求历史末尾所需的最小用户输入。
+fn user_input() -> ConversationItem {
+    ConversationItem::Message(NativeMessage::new(
+        MessageRole::User,
+        None,
+        vec![MessagePart::semantic_only(MessageSemantic::Text {
+            text: "测试输入".into(),
+        })],
+    ))
+}
+
 fn success(invocation_id: InvocationId, name: &str, value: Value) -> StoredToolResult {
     let bytes = canonical_json(&value);
     StoredToolResult {
+        subcalls: vec![],
         invocation_id,
         name: name.into(),
         payload: ResultPayload::Succeeded(SuccessContent::Json {
@@ -1368,23 +1391,30 @@ fn structured_steps_require_exact_pairing() {
         assert!(
             lattice_llm::protocol::projection::request_messages_to_wire(
                 &replay_origin(origin),
-                &[ConversationItem::Step(step)]
+                &RequestHistory::first_step(vec![ConversationItem::Step(step), user_input()])
+                    .expect("测试历史应以用户消息结尾")
             )
             .is_err(),
             "case {case}"
         );
     }
-    for role in [MessageRole::Tool, MessageRole::Assistant] {
-        let mut message = assistant.clone();
-        message.role = role;
-        assert!(
-            lattice_llm::protocol::projection::request_messages_to_wire(
-                &replay_origin(origin),
-                &[ConversationItem::Message(message)]
-            )
-            .is_err()
-        );
-    }
+    // 独立消息只接受用户角色；系统提示由 `ChatRequest.system_prompt` 承载，历史里的系统消息同样拒绝。
+    // 用纯文本消息，使拒绝只能来自角色；其余非用户角色走同一个分支。
+    let system = ConversationItem::Message(NativeMessage::new(
+        MessageRole::System,
+        None,
+        vec![MessagePart::semantic_only(MessageSemantic::Text {
+            text: "系统提示".into(),
+        })],
+    ));
+    assert!(matches!(
+        lattice_llm::protocol::projection::request_messages_to_wire(
+            &replay_origin(origin),
+            &RequestHistory::first_step(vec![system, user_input()])
+                .expect("测试历史应以用户消息结尾")
+        ),
+        Err(ProjectionError::InvalidStep { .. })
+    ));
 }
 
 #[test]
@@ -1406,13 +1436,15 @@ fn structured_result_outcomes_and_large_success() {
             message: "failed".into(),
         }),
         ResultPayload::Failed(rejected),
-        ResultPayload::Indeterminate(IndeterminateCause::Cancelled),
+        ResultPayload::Indeterminate(IndeterminateCause::Reported),
         ResultPayload::NotExecuted,
         ResultPayload::Indeterminate(IndeterminateCause::NoResult),
         ResultPayload::Succeeded(SuccessContent::OutputTooLarge {
             digest: [0xab; 32],
             byte_length: 65537,
         }),
+        ResultPayload::Cancelled,
+        ResultPayload::Deadline,
     ];
     for origin in [
         Protocol::ChatCompletions,
@@ -1432,8 +1464,31 @@ fn structured_result_outcomes_and_large_success() {
         if let MessageSemantic::ToolCall { call } = &mut assistant.parts[0].semantic {
             call.provider_call_id = Some("real-id".into());
         }
+        if origin == Protocol::ChatCompletions {
+            let mut result = StoredToolResult {
+                invocation_id: invocation(0),
+                name: "get_weather".into(),
+                payload: ResultPayload::Indeterminate(IndeterminateCause::NoResult),
+                subcalls: vec![],
+            };
+            result.subcalls.push(
+                lattice_conversation::SubcallDispatch::new(
+                    "dev".into(),
+                    "weather".into(),
+                    "get".into(),
+                    &serde_json::json!({}),
+                )
+                .into_record(0),
+            );
+            let wire = tool_results_to_wire(origin, &assistant, &[result]).unwrap();
+            assert_eq!(
+                wire[0]["content"],
+                r#"{"content":{"cause":"no_result","outcome":"indeterminate"},"effects":[{"call":"dev.weather.get","effects":[],"incomplete":"indeterminate"}]}"#
+            );
+        }
         for (index, payload) in variants.iter().enumerate() {
             let results = [StoredToolResult {
+                subcalls: vec![],
                 invocation_id: invocation(0),
                 name: "get_weather".into(),
                 payload: payload.clone(),
@@ -1475,13 +1530,15 @@ fn structured_result_outcomes_and_large_success() {
                 ),
                 3 => assert_eq!(
                     json,
-                    serde_json::json!({"outcome":"indeterminate","cause":"cancelled"})
+                    serde_json::json!({"outcome":"indeterminate","cause":"reported"})
                 ),
                 4 => assert_eq!(json, serde_json::json!({"outcome":"not_executed"})),
                 5 => assert_eq!(
                     json,
                     serde_json::json!({"outcome":"indeterminate","cause":"no_result"})
                 ),
+                7 => assert_eq!(json, serde_json::json!({"outcome":"cancelled"})),
+                8 => assert_eq!(json, serde_json::json!({"outcome":"deadline"})),
                 _ => assert_eq!(json["outcome"], "succeeded"),
             }
             if index == 6 {
@@ -1526,6 +1583,7 @@ fn structured_result_fixtures_and_missing_ids() {
         )];
         if origin != Protocol::GenerateContent {
             results.push(StoredToolResult {
+                subcalls: vec![],
                 invocation_id: invocation(1),
                 name: "get_time".into(),
                 payload: ResultPayload::NotExecuted,
@@ -1553,10 +1611,11 @@ fn structured_result_fixtures_and_missing_ids() {
         let saved = step.clone();
         let projected = lattice_llm::protocol::projection::request_messages_to_wire(
             &replay_origin(Protocol::GenerateContent),
-            &[ConversationItem::Step(step.clone())],
+            &RequestHistory::first_step(vec![ConversationItem::Step(step.clone()), user_input()])
+                .expect("测试历史应以用户消息结尾"),
         )
         .unwrap();
-        let serialized = serde_json::to_string(&projected.messages).unwrap();
+        let serialized = serde_json::to_string(&projected).unwrap();
         for (_, call) in step.assistant.tool_calls() {
             assert!(serialized.contains(call.provider_call_id.as_deref().unwrap()));
         }
@@ -1569,7 +1628,8 @@ fn structured_result_fixtures_and_missing_ids() {
                     call.provider_call_id = None;
                 }
             }
-            let history = [ConversationItem::Step(old)];
+            let history = RequestHistory::continuation(vec![ConversationItem::Step(old)])
+                .expect("测试历史应以已完成工具步骤结尾");
             for (target, call_key, result_key) in [
                 (Protocol::ChatCompletions, "id", "tool_call_id"),
                 (Protocol::Messages, "id", "tool_use_id"),
@@ -1581,8 +1641,7 @@ fn structured_result_fixtures_and_missing_ids() {
                     &replay_origin(target),
                     &history,
                 )
-                .unwrap()
-                .messages;
+                .unwrap();
                 let (call, result) = match target {
                     Protocol::ChatCompletions => (&messages[0]["tool_calls"][0], &messages[1]),
                     Protocol::Messages => (&messages[0]["content"][0], &messages[1]["content"][0]),
@@ -1800,27 +1859,18 @@ fn assistant_and_invalid_image_placements_are_rejected_across_all_protocols() {
             }],
         );
         assert_eq!(
-            request_messages_to_wire(&origin, &[ConversationItem::Message(user_with_replay)]),
+            request_messages_to_wire(
+                &origin,
+                &RequestHistory::first_step(vec![
+                    ConversationItem::Message(user_with_replay),
+                    user_input()
+                ])
+                .expect("测试历史应以用户消息结尾")
+            ),
             Err(ProjectionError::InvalidImagePlacement(
                 ImagePlacementError::UnexpectedReplayState { part: 1 }
             )),
             "{protocol:?} 携带回放状态的用户图片必须拒绝"
-        );
-
-        let system_with_image = NativeMessage::<BoundToolCall>::new(
-            MessageRole::System,
-            None,
-            vec![MessagePart::semantic_only(MessageSemantic::Image { image })],
-        );
-        assert_eq!(
-            request_messages_to_wire(&origin, &[ConversationItem::Message(system_with_image)]),
-            Err(ProjectionError::InvalidImagePlacement(
-                ImagePlacementError::DisallowedRole {
-                    role: MessageRole::System,
-                    part: 1,
-                }
-            )),
-            "{protocol:?} 系统消息包含图片必须拒绝"
         );
     }
 

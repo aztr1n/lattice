@@ -36,8 +36,8 @@ use lattice_conversation::{
     ToolResultOutcome, UnboundToolCall, validate_image_placement,
 };
 use lattice_conversation::{
-    ConversationItem, MAX_TOOL_CONTENT_BYTES, ResultPayload, StoredToolResult, SuccessContent,
-    bound_tool_error_message, canonical_json, tool_content_digest,
+    ConversationItemRef, MAX_TOOL_CONTENT_BYTES, RequestHistory, ResultPayload, StoredToolResult,
+    SuccessContent, canonical_json, project_tool_result, tool_content_digest,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -149,15 +149,18 @@ impl WireReply {
             ReplyOutcome::Complete { message } => Ok(message.into_message()),
             ReplyOutcome::Rejected {
                 rejection: lattice_conversation::AttemptRejection::InvalidToolCall { validation },
+                ..
             } => Err(ProjectionError::InvalidToolCall(validation)),
             ReplyOutcome::Interrupted {
                 reason: ReplyStop::OutputLimit(interruption),
+                ..
             } => Err(ProjectionError::OutputLimitExceeded {
                 provider: self.origin,
                 interruption,
             }),
             ReplyOutcome::Interrupted {
                 reason: ReplyStop::Stream(StreamStop::Protocol(error)),
+                ..
             } => Err(ProjectionError::Protocol(error)),
             ReplyOutcome::Interrupted { .. } => {
                 unreachable!("synchronous wire decoder has no transport")
@@ -247,55 +250,37 @@ pub fn project_cross_provider<S: ToolCallState>(
     projected
 }
 
-/// Provider request messages projected from durable bound conversation history.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RequestMessages<M = Value> {
-    /// Provider system-instruction text, merged in source order.
-    pub system: Option<String>,
-    /// Provider-native non-system message objects in conversation order.
-    pub messages: Vec<M>,
-}
-
 /// 纯文本请求投影测试入口，固定不回放 Chat Completions reasoning（ReasoningReplay::None）。
 /// 按 features 选择回放方式及含图流式编码的生产入口是 request_messages_with_replay。
 /// 两条入口共用同一份投影实现，按完整来源决定回放材料，原样保留 call ID，不补造目标 provider 身份。
 pub fn request_messages_to_wire(
     origin: &ReplayOrigin,
-    history: &[ConversationItem],
-) -> Result<RequestMessages, ProjectionError> {
+    history: &RequestHistory,
+) -> Result<Vec<Value>, ProjectionError> {
     let projected = request_messages_with_replay(origin, history, ReasoningReplay::None)?;
-    let messages = items_to_values(&projected.messages)?;
-    Ok(RequestMessages {
-        system: projected.system,
-        messages,
-    })
+    items_to_values(&projected)
 }
 
 /// 按调用方给出的 ReasoningReplay 投影请求消息列表。
 pub(crate) fn request_messages_with_replay(
     origin: &ReplayOrigin,
-    history: &[ConversationItem],
+    history: &RequestHistory,
     replay: ReasoningReplay,
-) -> Result<RequestMessages<WireItem>, ProjectionError> {
-    let mut system = None;
+) -> Result<Vec<WireItem>, ProjectionError> {
     let mut messages = Vec::new();
-    for item in history {
+    for item in history.iter() {
         match item {
-            ConversationItem::Message(message) => match message.role {
-                MessageRole::System => {
-                    validate_image_placement(message)?;
-                    push_system_text(&mut system, &plain_text(origin.protocol, message)?);
-                }
+            ConversationItemRef::Message(message) => match message.role {
                 MessageRole::User => {
                     messages.push(user_message_to_wire(origin.protocol, message)?);
                 }
                 _ => {
                     return Err(ProjectionError::InvalidStep {
-                        detail: "standalone message must be system or user",
+                        detail: "standalone message must be user",
                     });
                 }
             },
-            ConversationItem::Step(step) => {
+            ConversationItemRef::Step(step) => {
                 let projected = project_cross_provider(&step.assistant, origin);
                 // 先核完整配对，再生成 wire；不从相邻历史修补结果。
                 let results = tool_results_to_wire(origin.protocol, &projected, &step.results)?;
@@ -308,7 +293,7 @@ pub(crate) fn request_messages_with_replay(
             }
         }
     }
-    Ok(RequestMessages { system, messages })
+    Ok(messages)
 }
 
 fn user_message_to_wire(
@@ -373,16 +358,6 @@ fn plain_text(
     Ok(text)
 }
 
-fn push_system_text(system: &mut Option<String>, text: &str) {
-    match system {
-        Some(existing) => {
-            existing.push_str("\n\n");
-            existing.push_str(text);
-        }
-        None => *system = Some(text.to_string()),
-    }
-}
-
 fn user_to_wire(origin: Protocol, text: &str) -> Value {
     match origin {
         Protocol::ChatCompletions => serde_json::json!({
@@ -415,29 +390,6 @@ struct ToolResultClosure {
     name: String,
     outcome: ToolResultOutcome,
     content: String,
-}
-
-fn closure_content(payload: &ResultPayload) -> String {
-    use serde_json::json;
-    let value = match payload {
-        ResultPayload::Succeeded(SuccessContent::Json { value, .. }) => {
-            return canonical_json(value);
-        }
-        ResultPayload::Succeeded(SuccessContent::OutputTooLarge {
-            digest,
-            byte_length,
-        }) => json!({
-            "outcome": "succeeded", "content_unavailable": "output_too_large",
-            "digest": digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            "byte_length": byte_length,
-        }),
-        ResultPayload::Failed(error) => {
-            json!({"error":{"code":&error.code, "message": bound_tool_error_message(&error.message)}})
-        }
-        ResultPayload::NotExecuted => json!({"outcome":"not_executed"}),
-        ResultPayload::Indeterminate(cause) => json!({"outcome":"indeterminate","cause":cause}),
-    };
-    canonical_json(&value)
 }
 
 /// 按助手调用顺序核验精确结果配对；provider ID 只来自同一个调用。
@@ -490,7 +442,7 @@ pub fn tool_results_to_wire(
             provider_call_id: call.provider_call_id.clone(),
             name: result.name.clone(),
             outcome: result.payload.outcome(),
-            content: closure_content(&result.payload),
+            content: project_tool_result(result),
         });
     }
     if closures.is_empty() {

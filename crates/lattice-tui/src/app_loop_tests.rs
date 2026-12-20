@@ -818,6 +818,7 @@ fn configure_before_first_view_confirm_preserves_initial_expected_position() {
     let root = tempfile::tempdir().unwrap();
     let unused = lattice_local::AgentName::parse("unused").unwrap();
     let options = TuiOptions {
+        node_names: None,
         session_id: Some(SESSION.into()),
         agent: Some(unused),
         session_dir: root.path().join("history"),
@@ -1635,6 +1636,7 @@ impl Harness {
         let root = tempfile::tempdir().unwrap();
         let unused = lattice_local::AgentName::parse("unused").unwrap();
         let options = TuiOptions {
+            node_names: None,
             session_id: Some(SESSION.into()),
             agent: Some(unused),
             session_dir: root.path().join("history"),
@@ -2647,6 +2649,7 @@ async fn readonly_open_rejects_mismatched_project_path_before_watch() {
     let current = tempfile::tempdir().expect("创建当前工作区临时目录");
     let workspace = std::fs::canonicalize(current.path()).expect("解析当前工作区");
     let options = crate::TuiOptions {
+        node_names: None,
         session_id: Some("abcd".into()),
         agent: None,
         session_dir: current.path().join("state"),
@@ -2839,6 +2842,7 @@ async fn submit_before_first_watch_head_carries_startup_head_version() {
         _ => Reply::Never,
     });
     let options = crate::TuiOptions {
+        node_names: None,
         session_id: Some(SESSION.into()),
         agent: None,
         session_dir: dir.path().join("state"),
@@ -2915,6 +2919,7 @@ async fn startup_configure_and_open_modes_enforce_configure_and_busy_before_watc
         _ => Reply::Never,
     });
     let new_opts = crate::TuiOptions {
+        node_names: Some(vec!["notes".into()]),
         session_id: None,
         agent: Some(lattice_local::AgentName::parse("coder").unwrap()),
         session_dir: dir.path().join("state"),
@@ -2929,6 +2934,7 @@ async fn startup_configure_and_open_modes_enforce_configure_and_busy_before_watc
     let cfg_req = &requests(&seen, "configure").next().unwrap()["request"];
     assert!(cfg_req["session"].get("new").is_some());
     assert_eq!(cfg_req["agent"], json!("coder"));
+    assert_eq!(cfg_req["node_names"], json!(["notes"]));
     let local = err.downcast_ref::<LocalError>().expect("保持 LocalError");
     assert!(local.message.contains("agent profile missing"));
 
@@ -2956,7 +2962,7 @@ async fn startup_configure_and_open_modes_enforce_configure_and_busy_before_watc
     assert_eq!(created_ctx.initial_head.agent.as_str(), "coder");
     assert!(created_ctx.initial_adjustment.is_some());
 
-    // 3. `lattice tui S --agent A` 遇到 Busy 时写明会话正在执行一轮、稍后再试，并退出。
+    // 3. 打开已有会话并指定 Agent 或节点名单，遇到 Busy 时写明会话正在执行一轮、稍后再试，并退出。
     let raw_cwd = std::os::unix::ffi::OsStrExt::as_bytes(workspace.as_os_str()).to_vec();
     let busy_peer = Peer::start(move |r| match r["operation"].as_str() {
         Some("resolve_session") => Reply::Now(json!({
@@ -2975,34 +2981,43 @@ async fn startup_configure_and_open_modes_enforce_configure_and_busy_before_watc
         ))),
         _ => Reply::Never,
     });
-    let existing_agent_opts = crate::TuiOptions {
-        session_id: Some("11111111".into()),
-        agent: Some(lattice_local::AgentName::parse("reviewer").unwrap()),
-        session_dir: dir.path().join("state"),
-        project_root: workspace.clone(),
-    };
-    let busy_err =
-        match crate::session::open_or_create(&existing_agent_opts, &workspace, &busy_peer.client)
-            .await
-        {
-            Ok(_) => panic!("已有会话 configure Busy 必须以启动错误退出"),
-            Err(err) => err,
+    for (i, (agent, node_names)) in [
+        (
+            Some(lattice_local::AgentName::parse("reviewer").unwrap()),
+            None,
+        ),
+        (None, Some(vec![])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let options = crate::TuiOptions {
+            node_names: node_names.clone(),
+            session_id: Some("11111111".into()),
+            agent,
+            session_dir: dir.path().join("state"),
+            project_root: workspace.clone(),
         };
-    let seen = busy_peer.wait(|s| count(s, "configure") == 1).await;
-    assert_eq!(count(&seen, "watch"), 0);
-    assert_eq!(
-        requests(&seen, "configure").next().unwrap()["request"]["session"],
-        json!({"existing": sid()})
-    );
-    let busy_local = busy_err
-        .downcast_ref::<LocalError>()
-        .expect("保持 LocalError");
-    assert_eq!(busy_local.kind, LocalErrorKind::Busy);
-    assert!(
-        busy_local.message.contains("正在执行一轮") && busy_local.message.contains("稍后再试"),
-        "Busy 错误应说明会话正在执行一轮、稍后再试：{}",
-        busy_local.message
-    );
+        let busy_err =
+            match crate::session::open_or_create(&options, &workspace, &busy_peer.client).await {
+                Ok(_) => panic!("已有会话 configure Busy 必须以启动错误退出"),
+                Err(err) => err,
+            };
+        let seen = busy_peer.wait(|s| count(s, "configure") == i + 1).await;
+        assert_eq!(count(&seen, "watch"), 0);
+        let request = &requests(&seen, "configure").nth(i).unwrap()["request"];
+        assert_eq!(request["session"], json!({"existing": sid()}));
+        assert_eq!(request["node_names"], json!(node_names));
+        let busy_local = busy_err
+            .downcast_ref::<LocalError>()
+            .expect("保持 LocalError");
+        assert_eq!(busy_local.kind, LocalErrorKind::Busy);
+        assert!(
+            busy_local.message.contains("正在执行一轮") && busy_local.message.contains("稍后再试"),
+            "Busy 错误应说明会话正在执行一轮、稍后再试：{}",
+            busy_local.message
+        );
+    }
 }
 
 #[tokio::test]
@@ -3620,4 +3635,114 @@ fn apply_clipboard_invalid_image_pushes_error_and_no_session_pushes_warn() {
         "未检测到图形会话（WAYLAND_DISPLAY 或 DISPLAY），无法读取剪贴板；可直接粘贴本地图片路径"
     );
     assert!(app.input == before, "推 Warn 后输入区应保持不变");
+}
+
+#[test]
+fn retry_replaces_one_body_and_only_marks_an_incomplete_closing() {
+    for outcome in ["completed", "failed", "cancelled"] {
+        let id = lattice_local::new_turn_id();
+        let first = || step(2, id, 0).retried("warn", "首次断流").partial("片段甲");
+        let mut h = Harness::new(false);
+        let app = &mut h.app;
+        open_view(
+            app,
+            head(2, Some(id), true),
+            vec![step(2, id, 0).sent().entry()],
+        );
+        app.apply_view(text(2, 0, 0, &[("片段甲", false)]));
+        let body_id = app.blocks.entries[1].id;
+        app.push_status(crate::connection::handoff_status("连接说明"));
+        let connection_id = app.blocks.entries.last().unwrap().id;
+        app.apply_view(entry_update(first().entry()));
+        assert_eq!(app.activity(), Activity::Retrying);
+        assert!(app.dock.shows_input());
+        app.apply_view(entry_update(first().sent().entry()));
+        app.apply_view(text(2, 1, 0, &[("思考", true)]));
+        assert_eq!(app.activity(), Activity::Retrying);
+        assert_eq!(app.blocks.len(), 3);
+        assert!(matches!(&app.blocks[1], Block::Assistant(text) if text == "片段甲"));
+        if outcome != "cancelled" {
+            app.apply_view(text(2, 1, "思考".len(), &[("片段乙", false)]));
+            assert_eq!(app.activity(), Activity::Generating);
+            assert_eq!(app.blocks.len(), 3);
+            assert!(matches!(&app.blocks[1], Block::Assistant(text) if text == "片段乙"));
+        }
+        let last = match outcome {
+            "completed" => first().completed_attempt(1).text("片段乙完成").finished(),
+            "failed" => first().stopped_attempt(outcome).partial("片段乙停止"),
+            _ => first().stopped_attempt(outcome),
+        }
+        .entry();
+        for _ in 0..3 {
+            app.apply_view(entry_update(last.clone()));
+        }
+        assert_eq!(app.blocks.len(), 4);
+        assert_eq!(app.blocks.entries[1].id, body_id);
+        assert_eq!(app.blocks.entries[3].id, connection_id);
+        if outcome == "failed" {
+            let error = app.dock.message().unwrap();
+            assert!(error.text.contains("provider failure"));
+            assert!(error.text.contains("回复不完整"));
+            app.apply_action(KeyAction::Clear);
+        }
+        let shown = transcript(app);
+        assert!(
+            !shown.contains("首次断流") && !shown.contains("provider failure"),
+            "{shown}"
+        );
+        match outcome {
+            "completed" => {
+                assert!(
+                    matches!(&app.blocks[1], Block::HistoryAssistant(reply) if reply.text.as_ref() == "片段乙完成")
+                );
+                assert!(!shown.contains("回复不完整"));
+            }
+            "failed" => {
+                assert!(matches!(&app.blocks[1], Block::Assistant(text) if text == "片段乙停止"));
+                assert!(shown.contains("失败 · 回复不完整"), "{shown}");
+            }
+            _ => {
+                assert!(matches!(&app.blocks[1], Block::Assistant(text) if text == "片段甲"));
+                assert!(shown.contains("已取消 · 回复不完整"), "{shown}");
+            }
+        }
+        let expected_blocks = app.blocks.entries[..3]
+            .iter()
+            .map(|entry| entry.block.clone())
+            .collect::<Vec<_>>();
+        open_view(app, head(2, Some(id), false), vec![last.clone()]);
+        let start = app.blocks.node_start(NodeId(2)).unwrap();
+        assert_eq!(
+            app.blocks.entries[app.blocks.group(start)]
+                .iter()
+                .map(|entry| entry.block.clone())
+                .collect::<Vec<_>>(),
+            expected_blocks
+        );
+        let mut older = Harness::new(false);
+        open_view(
+            &mut older.app,
+            head(4, None, false),
+            vec![user(3, id, 2, "later")],
+        );
+        older.app.apply_older(
+            OlderRequest {
+                session_id: sid(),
+                before: NodeId(3),
+                epoch: older.app.epoch,
+            },
+            Ok(LocalHistory {
+                entries: vec![last],
+                has_more: false,
+            }),
+        );
+        let start = older.app.blocks.node_start(NodeId(2)).unwrap();
+        assert_eq!(
+            older.app.blocks.entries[older.app.blocks.group(start)]
+                .iter()
+                .map(|entry| entry.block.clone())
+                .collect::<Vec<_>>(),
+            expected_blocks
+        );
+    }
 }

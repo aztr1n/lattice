@@ -39,6 +39,7 @@ flowchart LR
     B["已构建的 lattice 与 lattice-daemon 二进制"] --> D
     D -->|公开 CLI、Local IPC 或 PTY| P["产品路径"]
     P -->|正式 provider 协议| F["本地 fake LLM"]
+    P -->|CXP v2| N["本地假 CXP 节点"]
     P -->|文件操作| W["场景工作区"]
     P -->|输出与退出状态| A["断言与证据记录"]
     W -->|可观察文件状态| A
@@ -61,11 +62,12 @@ LATTICE_BIN 或 LATTICE_DAEMON_BIN 未设置、路径不存在、不能规范化
 ```
 
 - 被测二进制与验证对象相符：文件存在、可执行与路径规范化证明不了二进制是最新的，调用者核对 `lattice` 与 `lattice-daemon` 的来源、构建配置与所测工作区。
-- `xtask ci` 只在 `LATTICE_BIN` / `LATTICE_DAEMON_BIN` 未设置时补入当前仓库 `target/debug/` 下的路径；在 worktree 中显式指向本 worktree 的产物。
+- `xtask ci` 只在 `LATTICE_BIN` / `LATTICE_DAEMON_BIN` 未设置时补入当前检出的 Cargo target 目录下的 `debug/` 路径；在 worktree 中显式指向本 worktree 的产物。
 
 ### 假工具与故障注入
 
-- 生产二进制不暴露内置工具，测试 feature 只定义在 `lattice-server`。需要工具循环的场景配合开启 `lattice-server/test-fake-tools` 构建的 `lattice-daemon` 二进制与 harness 的 `fake-tools` feature，在后台首次启动前经 `ScenarioWorld::set_env("LATTICE_TEST_TOOLS", ...)` 传入逗号分隔的工具名启用假执行器。
+- [`act` 场景](../../crates/lattice-system-harness/tests/direct_cxp/main.rs)使用无测试 feature 的后台、同一构建的 `lattice-act` 和场景内的[假 CXP 节点](../../crates/lattice-system-harness/tests/direct_cxp/node.rs)。假节点通过场景主目录下的套接字收发 CXP v2 帧，按请求控制回复和断连，供场景观察调用与结算。
+- 需要假执行器的场景配合开启 `lattice-server/test-fake-tools` 构建的 `lattice-daemon` 二进制与 harness 的 `fake-tools` feature，在后台首次启动前经 `ScenarioWorld::set_env("LATTICE_TEST_TOOLS", ...)` 传入逗号分隔的工具名启用假执行器。
 - 崩溃、调度交错与模拟错误由后台 feature `test-crash-barriers`（转发 `lattice-session/test-crash-barriers`）插桩，钩子只在这个 feature 下编译；构建被测后台时显式开启 `lattice-server/test-crash-barriers`，harness 用 `crash-barriers` feature 启用对应场景。
 
 | 插桩 | 作用 |
@@ -128,16 +130,20 @@ LATTICE_BIN 或 LATTICE_DAEMON_BIN 未设置、路径不存在、不能规范化
 
 ### 构建被测产物
 
+后台与安装脚本场景都从 `lattice-daemon` 所在目录取 `lattice-act`。`lattice-act` 使用[独立工作区](../architecture/crates.md#组件与依赖关系)，须单独调用 Cargo，指定与主工作区相同的 target 目录。以下命令使用默认的 `target/`。
+
 ```sh
 # 调试构建，并导出被测前后台二进制与失败 bundle 目录的绝对路径
+cargo build --manifest-path crates/lattice-act/Cargo.toml --bin lattice-act --target-dir target
 cargo build -p lattice-cli -p lattice-daemon --bins
 export LATTICE_BIN="$(pwd)/target/debug/lattice"
 export LATTICE_DAEMON_BIN="$(pwd)/target/debug/lattice-daemon"
 export LATTICE_HARNESS_FAILURE_DIR="$(pwd)/target/harness-failures"
 
-# 锁定依赖的 release 构建，并核对两个产物的 SHA-256
+# 锁定依赖的 release 构建，并核对三个产物的 SHA-256
 cargo build --locked --release -p lattice-cli -p lattice-daemon --bins
-sha256sum target/release/lattice target/release/lattice-daemon
+cargo build --locked --release --manifest-path crates/lattice-act/Cargo.toml --bin lattice-act --target-dir target
+sha256sum target/release/lattice target/release/lattice-daemon target/release/lattice-act
 ```
 
 | 原则 | 做法 |
@@ -150,15 +156,16 @@ sha256sum target/release/lattice target/release/lattice-daemon
 ### 运行测试
 
 ```sh
-# crate 测试
+# 主工作区的单个 crate
 cargo test -p <crate>
 
 # harness：单个场景文件，或全部默认场景
 cargo test -p lattice-system-harness --test <场景文件名>
 cargo test -p lattice-system-harness
 
-# 全工作区
+# 主工作区与独立工作区
 cargo test --workspace
+cargo test --manifest-path crates/lattice-act/Cargo.toml --target-dir target
 
 # 假工具与崩溃屏障场景：先构建带测试 feature 的后台
 cargo build -p lattice-daemon --bin lattice-daemon \
@@ -171,11 +178,11 @@ cargo test -p lattice-system-harness --features fake-tools,crash-barriers
 
 ### 验证集与显式 feature
 
-`xtask ci`、`ci.yml` 与 `full-gate.yml` 均按两轮运行：第一轮构建无测试 feature 的 `lattice` 与 `lattice-daemon` 生产二进制（`cargo build -p lattice-cli -p lattice-daemon --bins`），运行全部 crate 默认测试与默认 harness 场景；第二轮先对 `lattice-server`、`lattice-daemon`（`--features lattice-server/test-fake-tools,lattice-server/test-crash-barriers`）及 `lattice-system-harness`（`--features fake-tools,crash-barriers`）执行 clippy，再用 `--features lattice-server/test-fake-tools,lattice-server/test-crash-barriers` 构建 `lattice-daemon` 覆盖 `target/debug/lattice-daemon`（前端 `lattice` 沿用第一轮产物，`LATTICE_BIN` 与 `LATTICE_DAEMON_BIN` 路径不变），运行 `lattice-server`（`test-fake-tools,test-crash-barriers`）与 `lattice-system-harness`（`fake-tools,crash-barriers`）的全部目标。
+`xtask ci`、`ci.yml` 与 `full-gate.yml` 均按两轮运行：第一轮[构建](#构建被测产物)无测试 feature 的 `lattice-act`、`lattice` 与 `lattice-daemon`，运行全部 crate 默认测试与默认 harness 场景；第二轮先对 `lattice-server`、`lattice-daemon`（`--features lattice-server/test-fake-tools,lattice-server/test-crash-barriers`）及 `lattice-system-harness`（`--features fake-tools,crash-barriers`）执行 clippy，再用 `--features lattice-server/test-fake-tools,lattice-server/test-crash-barriers` 构建 `lattice-daemon` 覆盖 `target/debug/lattice-daemon`（前端 `lattice` 沿用第一轮产物，`LATTICE_BIN` 与 `LATTICE_DAEMON_BIN` 路径不变），运行 `lattice-server`（`test-fake-tools,test-crash-barriers`）与 `lattice-system-harness`（`fake-tools,crash-barriers`）的全部目标。
 
 | 验证集 | 内容 | 运行 |
 | --- | --- | --- |
-| 普通验证 | 默认启用的快速、Direct-Local 与 PTY 场景，配无测试 feature 的 `lattice` 与 `lattice-daemon` 二进制 | 三处 CI 门禁第一轮、`rollout`（release 二进制）；本地按需 |
+| 普通验证 | 默认启用的快速、Direct-Local 与 PTY 场景，配无测试 feature 的三个发布二进制 | 三处 CI 门禁第一轮、`rollout`（release 二进制）；本地按需 |
 | 假工具场景 | `lattice-server` 的假执行器测试，以及标有 `#[cfg(feature = "fake-tools")]` 的工具循环场景（需要带 `lattice-server/test-fake-tools` 的 `lattice-daemon` 二进制、harness 的 `fake-tools` feature 与后台启动前设置的 `LATTICE_TEST_TOOLS`） | 三处 CI 门禁第二轮；本地按影响范围构建运行 |
 | 崩溃屏障 | `direct_crash_barriers`：需要带 `lattice-server/test-fake-tools,lattice-server/test-crash-barriers` 的 `lattice-daemon` 二进制与 harness 的 `fake-tools,crash-barriers` feature | 三处 CI 门禁第二轮；本地按影响范围构建运行 |
 
@@ -193,7 +200,7 @@ cargo test -p lattice-system-harness --features fake-tools,crash-barriers
 | `crates/lattice-system-harness/target/harness-failures/<场景>/` | 单独运行 harness 时的失败 bundle |
 | `target/harness-failures/<场景>/` | 本地 `xtask ci` 或 `LATTICE_HARNESS_FAILURE_DIR` 指定目录的失败 bundle；远程对应产物 `harness-failures-ubuntu-latest`、`harness-failures-full-gate` |
 | `target/rollout/rollout-alpha-<yyyymmddTHHMMSSZ>.json`、`target/rollout/alpha-latest.json` | rollout 主记录与最近一次记录（远程产物 `rollout-alpha-record`）；rollout 的失败 bundle 在 `target/rollout/harness-failures/<场景>/`，记入 `failure_artifacts` |
-| 远程产物 `nightly-binaries`、Release `nightly` 的附件 | rollout 通过时的两个 release 二进制与记录；按记录中的 `commit_sha` 与 `artifacts` 追溯来源 |
+| 远程产物 `nightly-binaries`、Release `nightly` 的附件 | rollout 通过时的三个 release 二进制与记录；按记录中的 `commit_sha` 与 `artifacts` 追溯来源 |
 
 ```sh
 jq '{schema_version, commit_sha, artifacts, verdict, rejection, steps: [.steps[] | {id, status}]}' target/rollout/alpha-latest.json
@@ -226,7 +233,7 @@ gh workflow run full-gate.yml --ref main -f publish_nightly=true   # 在 main �
 ```
 
 - rollout 在全部必需步骤实际通过时通过：失败、阻塞或跳过都算未通过，测试步骤要有非零的通过数。步骤结果逐步保存，未执行的步骤保持阻塞，失败证据与产物身份关联到对应构建。正式发布由维护者执行，见[项目宪章](../governance/charter.md)。
-- 滚动预发布 `nightly` 只在 main 的定时运行或勾选 `publish_nightly` 的手动运行中更新：`publish-nightly` 核对 rollout 记录的 `verdict` 为 `pass`、`commit_sha` 为本次运行的提交、两个二进制的 SHA-256 与记录一致，再把它们打包为 `lattice-nightly-x86_64-unknown-linux-gnu.tar.gz`，连同 `SHA256SUMS` 与 `rollout-record.json` 替换旧的 `nightly`；`nightly` 已是同一提交的完整发布时跳过。同一分支上的 `full-gate` 依次运行，较早的提交不会覆盖较新的 `nightly`。只有这个 job 持有 `contents: write`，它不检出也不运行仓库代码。
+- 滚动预发布 `nightly` 只在 main 的定时运行或勾选 `publish_nightly` 的手动运行中更新：`publish-nightly` 核对 rollout 记录的 `verdict` 为 `pass`、`commit_sha` 为本次运行的提交、三个二进制的 SHA-256 与记录一致，再把它们打包为 `lattice-nightly-x86_64-unknown-linux-gnu.tar.gz`，连同 `SHA256SUMS` 与 `rollout-record.json` 替换旧的 `nightly`；`nightly` 已是同一提交的完整发布时跳过。同一分支上的 `full-gate` 依次运行，较早的提交不会覆盖较新的 `nightly`。只有这个 job 持有 `contents: write`，它不检出也不运行仓库代码。
 - `.githooks/pre-commit` 只阻止误暂存被忽略的文件，测试由上表的入口运行。
 
 ## 验证

@@ -4,7 +4,7 @@
 //! 视图推送、历史查询与回执的消费：条目按 NodeId 维护，状态消息按是否新到进入 Dock 或对话记录。
 use super::fixtures::*;
 use super::*;
-use lattice_local::{CostEstimate, LocalErrorKind, UsageCompleteness::*};
+use lattice_local::{CostEstimate, LocalErrorKind, SubcallStage, UsageCompleteness::*};
 
 /// 结局行写 TurnId 的前 8 个字符。
 fn closing_text(turn: TurnId) -> String {
@@ -653,10 +653,7 @@ fn older_turns_insert_before_the_earliest_turn_and_keep_the_view() {
     assert!(row(&app, "answer-2") < row(&app, "prompt-3"));
     // 查询带来的结局不是新消息，直接进对话记录。
     assert!(app.dock.message().is_none(), "{}", docked(&app));
-    assert_eq!(
-        transcript(&app).matches("失败：provider failure").count(),
-        4
-    );
+    assert_eq!(transcript(&app).matches(" 失败").count(), 4);
     for _ in 0..20 {
         app.apply_action(KeyAction::ScrollPageUp);
     }
@@ -796,12 +793,12 @@ fn generating_text_is_replaced_by_the_entry_and_restarts_on_retry() {
         "{shown}"
     );
     app.push_status(status(NoticeLevel::Info, "after text"));
-    let retrying = || step(2, t, 0).retried("info", "HTTP 429");
+    let retrying = || step(2, t, 0).retried("info", "HTTP 429").partial("Hello");
     app.apply_view(LocalUpdate::Head(head(2, Some(t), true)));
     app.apply_view(entry_update(retrying().sent().entry()));
     assert!(
-        !transcript(&app).contains("Hello"),
-        "失败的尝试的文字随之移除"
+        transcript(&app).contains("Hello"),
+        "新请求输出首字前保留已保存的正文"
     );
     app.apply_view(text(2, 1, 0, &[("New", false)]));
     app.apply_view(text(2, 1, 3, &[(" answer", false)]));
@@ -819,12 +816,15 @@ fn generating_text_is_replaced_by_the_entry_and_restarts_on_retry() {
     app.apply_view(text(2, 1, 10, &[("!", false)]));
     let shown = transcript(&app);
     assert_eq!(shown.matches("New answer").count(), 1, "{shown}");
-    assert!(!shown.contains("New answer!"), "{shown}");
+    assert!(
+        !shown.contains("New answer!") && !shown.contains("Hello"),
+        "{shown}"
+    );
     assert!(row(&app, "New answer") < row(&app, "after text"));
 }
 
 #[test]
-fn retry_notices_and_closings_reach_the_dock_only_when_new() {
+fn retries_stay_quiet_and_only_fresh_failures_show_details() {
     let mut app = test_app(true);
     let (a, b) = (turn(1), turn(2));
     let running = |retries: &[(&str, &str)]| {
@@ -854,9 +854,11 @@ fn retry_notices_and_closings_reach_the_dock_only_when_new() {
         "初始条目中的提示与结局不打断输入"
     );
     let shown = transcript(&app);
-    for old in ["old retry", "initial retry", "失败：provider failure"] {
-        assert_eq!(shown.matches(old).count(), 1, "{old}: {shown}");
-    }
+    assert!(shown.contains(&closing_text(a)));
+    assert!(
+        !shown.contains("retry") && !shown.contains("provider failure"),
+        "{shown}"
+    );
     let retries = [
         ("warn", "initial retry"),
         ("info", "info retry"),
@@ -864,21 +866,8 @@ fn retry_notices_and_closings_reach_the_dock_only_when_new() {
     ];
     app.apply_view(LocalUpdate::Head(head(4, Some(b), true)));
     app.apply_view(entry_update(running(&retries).sent().entry()));
-    // 等级取自条目：Info 直接进对话记录，Error 暂驻 Dock 且不在条目中重复。
-    assert!(docked(&app).contains("fresh retry"), "{}", docked(&app));
-    assert_eq!(app.dock.message().unwrap().level, NoticeLevel::Error);
-    assert!(transcript(&app).contains("info retry"));
-    assert!(!transcript(&app).contains("fresh retry"));
-    app.apply_view(entry_update(running(&retries).sent().entry()));
-    assert!(
-        !transcript(&app).contains("fresh retry"),
-        "再推同一条目不重复"
-    );
-    app.apply_action(KeyAction::Clear);
-    assert!(
-        row(&app, "info retry") < row(&app, "fresh retry"),
-        "释放后回到条目中的原位"
-    );
+    assert!(app.dock.shows_input());
+    assert!(!transcript(&app).contains("retry"));
     app.apply_view(entry_update(
         running(&retries)
             .completed_attempt(1)
@@ -886,26 +875,17 @@ fn retry_notices_and_closings_reach_the_dock_only_when_new() {
             .stopped("failed")
             .entry(),
     ));
-    assert!(docked(&app).contains(&closing_text(b)), "{}", docked(&app));
+    assert!(docked(&app).contains("失败：provider failure"));
+    assert!(!docked(&app).contains("回复不完整"));
     assert!(!transcript(&app).contains(&closing_text(b)));
     app.apply_action(KeyAction::Clear);
     assert!(row(&app, "second answer") < row(&app, &closing_text(b)));
-    // 暂驻的提示不随条目丢弃而消失；释放后所属条目已不在，不再出现。
-    let c = turn(3);
-    app.apply_view(LocalUpdate::Head(head(6, Some(c), true)));
-    app.apply_view(entry_update(user(5, c, 3, "third")));
-    app.apply_view(entry_update(
-        step(6, c, 0)
-            .turn_ordinal(3)
-            .retried("warn", "dropped retry")
-            .sent()
-            .entry(),
-    ));
-    assert!(docked(&app).contains("dropped retry"));
-    open_view(&mut app, head(2, Some(a), false), turns(1..=1));
-    assert!(docked(&app).contains("dropped retry"));
-    app.apply_action(KeyAction::Clear);
-    assert!(!transcript(&app).contains("dropped retry"));
+    let shown = transcript(&app);
+    assert!(
+        !shown.contains("provider failure") && !shown.contains("回复不完整"),
+        "{shown}"
+    );
+    assert!(!shown.contains("retry"));
 }
 
 #[test]
@@ -952,38 +932,11 @@ fn reconnect_keeps_shown_content_until_the_first_initial_entry() {
 fn parked_message_reloaded_with_a_new_path_is_not_shown_twice() {
     let mut app = test_app(true);
     let t = turn(1);
-    let running = |retried: bool| {
-        let step = step(2, t, 0);
-        let step = if retried {
-            step.retried("error", "parked retry")
-        } else {
-            step
-        };
-        step.sent().entry()
-    };
     open_view(
         &mut app,
         head(2, Some(t), true),
-        vec![user(1, t, 1, "prompt"), running(false)],
+        vec![user(1, t, 1, "prompt"), step(2, t, 0).sent().entry()],
     );
-    app.apply_view(LocalUpdate::Head(head(2, Some(t), true)));
-    app.apply_view(entry_update(running(true)));
-    assert!(docked(&app).contains("parked retry"), "{}", docked(&app));
-    // 新路径仍含这个节点与尝试：条目重建后，暂驻期间仍不在条目中重复显示。
-    app.apply_view(LocalUpdate::Head(SessionHead {
-        path_replaced: true,
-        ..head(2, Some(t), true)
-    }));
-    app.apply_view(entry_update(user(1, t, 1, "prompt")));
-    app.apply_view(entry_update(running(true)));
-    assert!(docked(&app).contains("parked retry"));
-    assert!(
-        !transcript(&app).contains("parked retry"),
-        "{}",
-        transcript(&app)
-    );
-    app.apply_action(KeyAction::Clear);
-    assert_eq!(transcript(&app).matches("parked retry").count(), 1);
     // 结局按 TurnId：暂驻时重连，新视图再给出同一轮的结局也不重复显示。
     let stopped = || step(2, t, 0).text("answer").stopped("failed").entry();
     app.apply_view(LocalUpdate::Head(head(2, Some(t), false)));
@@ -1125,18 +1078,24 @@ fn lost_observation_marks_running_tools_unknown_and_keeps_the_turn_running() {
         vec![
             user(1, t, 1, "prompt"),
             step(2, t, 0)
-                .tool(1, false)
+                .act(&[("read", SubcallStage::Dispatched)])
                 .completed_attempt(1)
                 .executing()
                 .entry(),
         ],
     );
+    let shown = transcript(&app);
+    assert!(shown.contains("  dev.fs.read {} · 运行中"));
+    assert!(!shown.contains("外部效果"));
     app.apply_view(LocalUpdate::Connection {
         status: ConnectionStatus::Idle,
     });
     assert_eq!(app.phase, TurnPhase::Streaming);
     assert!(!app.connected);
     assert_eq!(tool_states(&app), [ToolState::Unknown]);
+    let shown = transcript(&app);
+    assert!(shown.contains("  dev.fs.read {} · 观察结果未知"));
+    assert!(!shown.contains("外部效果"));
     let warn = app.dock.message().unwrap();
     assert_eq!(
         (warn.level.clone(), warn.closing.clone()),
@@ -1878,13 +1837,13 @@ fn activity_follows_entries_and_generating_text() {
     assert_eq!(app.activity(), Activity::Waiting);
     app.apply_view(text(2, 0, 0, &[("hel", false)]));
     assert_eq!(app.activity(), Activity::Generating);
-    // 这次尝试失败并安排重试：半截文字作废，新尝试开始前是重试中。
+    // 退避及新请求等待首字期间都显示重试中。
     app.apply_view(entry_update(step(2, t, 0).retried("warn", "slow").entry()));
     assert_eq!(app.activity(), Activity::Retrying);
     app.apply_view(entry_update(
         step(2, t, 0).retried("warn", "slow").sent().entry(),
     ));
-    assert_eq!(app.activity(), Activity::Waiting);
+    assert_eq!(app.activity(), Activity::Retrying);
     app.apply_view(entry_update(
         step(2, t, 0)
             .retried("warn", "slow")
@@ -1958,6 +1917,120 @@ fn tool_lines_show_arguments_and_static_running() {
         .find(|line| line.contains("observe__workspace"))
         .unwrap();
     assert_eq!(line, r#"✓ observe__workspace {"… · 4 B"#, "{narrow:#?}");
+}
+
+#[test]
+fn ended_step_lists_subcalls_changes_and_incomplete_reasons_in_order() {
+    use lattice_local::{SubcallChange, SubcallEffect, SubcallEffects, SubcallOutcome, ToolError};
+    let rows = |calls: &[(&str, SubcallStage)]| {
+        let mut app = test_app(true);
+        let t = turn(1);
+        open_view(
+            &mut app,
+            head(2, Some(t), false),
+            vec![
+                user(1, t, 1, "prompt"),
+                step(2, t, 0)
+                    .completed_attempt(1)
+                    .executing()
+                    .act(calls)
+                    .entry(),
+            ],
+        );
+        transcript(&app)
+            .lines()
+            .skip_while(|row| !row.contains("dev.fs."))
+            .take_while(|row| row.starts_with("  "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let success = |content_bytes, effects| SubcallStage::Settled {
+        outcome: SubcallOutcome::Succeeded { content_bytes },
+        effects,
+    };
+    let change = |action: &str, target: &str| SubcallChange {
+        action: action.into(),
+        target: target.into(),
+        residue: "none".into(),
+    };
+    let entries = vec![SubcallEffect {
+        handle: "fs".into(),
+        kind: "file".into(),
+        changes: vec![change("write", "a"), change("delete", "b")],
+    }];
+    let failed = SubcallStage::Settled {
+        outcome: SubcallOutcome::Failed {
+            error: Some(ToolError {
+                code: "io".into(),
+                message: "读取失败".into(),
+            }),
+        },
+        effects: SubcallEffects::Complete { entries: vec![] },
+    };
+    assert_eq!(
+        rows(&[
+            (
+                "write",
+                success(Some(12), SubcallEffects::Complete { entries })
+            ),
+            (
+                "move",
+                success(Some(5), SubcallEffects::Truncated { entries: vec![] })
+            ),
+            ("open", failed),
+        ]),
+        [
+            "  ✓ dev.fs.write {} · 12 B",
+            "    write a",
+            "    delete b",
+            "  ✓ dev.fs.move {} · 5 B",
+            "    外部效果已截断，未列出其余项",
+            "  ▾ ✗ dev.fs.open {}",
+            "    读取失败",
+        ]
+        .join("\n")
+    );
+    assert_eq!(
+        rows(&[("list", success(None, SubcallEffects::Unavailable))]),
+        "  dev.fs.list {} · succeeded；结果材料不可用\n    外部效果不可用"
+    );
+    assert_eq!(
+        rows(&[("read", SubcallStage::Dispatched)]),
+        "  ▾ ✗ dev.fs.read {}\n    indeterminate\n    外部效果未确认"
+    );
+}
+
+#[test]
+fn stopped_tool_has_one_line_without_disclosure_marker() {
+    for (outcome, label) in [("cancelled", "已取消"), ("deadline", "已超时")] {
+        let mut app = test_app(true);
+        let t = turn(1);
+        open_view(
+            &mut app,
+            head(2, Some(t), true),
+            vec![
+                user(1, t, 1, "prompt"),
+                step(2, t, 0)
+                    .sent()
+                    .executing()
+                    .stopped_tool(1, outcome)
+                    .entry(),
+            ],
+        );
+        let shown = transcript(&app);
+        let rows = shown
+            .lines()
+            .filter(|line| line.contains("observe__workspace"))
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [format!(
+                r#"observe__workspace {{"path":"a.txt"}} · {label}"#
+            )]
+        );
+        assert!(!shown.contains('▾'));
+    }
 }
 
 fn store_hint_cases() -> Vec<(Option<lattice_local::StoreDiagnostic>, Option<&'static str>)> {

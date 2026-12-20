@@ -63,6 +63,9 @@ pub struct SendArgs {
         value_parser = parse_agent_name
     )]
     pub agent: Option<lattice_local::AgentName>,
+    /// 设置 CXP 节点名单，用逗号分隔，空字符串表示清空
+    #[arg(long, value_name = "名单", value_parser = crate::parse_nodes)]
+    pub nodes: Option<std::vec::Vec<String>>,
     /// 模型引用 <provider>/<model>，省略时继承
     #[arg(long, value_name = "模型", value_parser = parse_model_ref)]
     pub model: Option<lattice_local::ModelRef>,
@@ -712,12 +715,14 @@ pub(super) async fn execute_feed(
         planned_refs.push(image);
         plan_parts.push(lattice_local::UserInputPart::Image { image });
     }
+    let timezone = lattice_local::CallerTimeZone::detect_client();
     let placeholder = lattice_local::new_session_id();
     let local_plan = lattice_local::PlannedFeedRequest {
         session: placeholder,
         workspace: workspace.clone(),
         channel: args.channel.clone(),
         parts: plan_parts.clone(),
+        timezone: timezone.clone(),
         expected_position: args.expected_position,
     };
     lattice_local::check_feed_plan(&local_plan)?;
@@ -736,6 +741,7 @@ pub(super) async fn execute_feed(
         workspace: workspace.clone(),
         channel: args.channel.clone(),
         parts: plan_parts,
+        timezone: timezone.clone(),
         expected_position: args.expected_position,
     };
     lattice_local::check_feed_plan(&verified_plan)?;
@@ -754,6 +760,7 @@ pub(super) async fn execute_feed(
             workspace,
             channel: args.channel,
             parts,
+            timezone,
             expected_position: args.expected_position,
         })
         .await?;
@@ -1330,6 +1337,18 @@ pub(super) fn render_turn(turn: &lattice_local::TurnDetail) -> String {
                 attempt.attempt,
                 serde_json::to_string(attempt).expect("attempt")
             );
+            if let lattice_local::AttemptEndDetail::Stopped {
+                partial_text: Some(partial),
+                ..
+            } = &attempt.end
+            {
+                let _ = writeln!(
+                    text,
+                    "    第 {} 次请求已中断，回复不完整：{}",
+                    attempt.attempt.saturating_add(1),
+                    serde_json::to_string(partial).expect("partial_text")
+                );
+            }
         }
         for slot in &step.slots {
             let _ = writeln!(
@@ -1703,6 +1722,7 @@ mod session_cli {
         assert!(text.contains("cancelled notice"));
         assert!(text.contains("alpha"));
     }
+
     #[test]
     fn turn_output_keeps_reserved_node_and_process_exit_conclusion() {
         let turn: lattice_local::TurnDetail = serde_json::from_value(serde_json::json!({
@@ -1778,6 +1798,7 @@ mod session_cli {
     fn turn_slot_output_uses_slot_state_reason_and_tool_identity_without_evidence() {
         let slot_json = serde_json::json!({
             "invocation_id": "10000000-0000-4000-8000-000000000001",
+            "subcalls": [],
             "binding": {
                 "session_id": "11111111111141118111111111111111",
                 "turn_id": "10000000-0000-4000-8000-000000000001",

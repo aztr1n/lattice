@@ -40,7 +40,7 @@ impl EffortSource {
 
 /// `resolve_settings` 的计算基准：显式给定的 agent profile，或已有会话的当前设置。
 pub(crate) enum SettingsBase<'a> {
-    Agent(LoadedAgent),
+    Agent(LoadedAgent, Vec<String>),
     Current(&'a SessionSettings),
 }
 
@@ -49,33 +49,51 @@ pub(crate) fn resolve_settings(
     base: SettingsBase<'_>,
     cmd_model: Option<ModelRef>,
     cmd_effort: Option<Effort>,
+    cmd_node_names: Option<Vec<String>>,
     auth: Option<&lattice_llm::auth::AuthStore>,
     supported_efforts: impl FnOnce(&ModelRef) -> Result<Vec<Effort>, lattice_llm::LlmError>,
 ) -> Result<(SessionSettings, Option<EffortAdjustment>), ConfigRejection> {
-    let (profile, system_prompt, base_model, base_effort, default_effort, same_model_source) =
-        match base {
-            SettingsBase::Agent(loaded) => {
-                let base_model = loaded.profile.effective.default_model.clone();
-                let base_effort = loaded.profile.effective.default_effort;
-                (
-                    loaded.profile.effective,
-                    loaded.profile.system_prompt,
-                    base_model,
-                    base_effort,
-                    base_effort,
-                    EffortSource::ProfileFile(loaded.source_path),
-                )
-            }
-            SettingsBase::Current(current) => (
-                current.profile.clone(),
-                current.system_prompt.clone(),
-                current.model.clone(),
-                current.effort,
-                current.profile.default_effort,
-                EffortSource::SessionSettings,
-            ),
-        };
+    let (
+        base_node_names,
+        profile,
+        system_prompt,
+        base_model,
+        base_effort,
+        default_effort,
+        same_model_source,
+    ) = match base {
+        SettingsBase::Agent(loaded, node_names) => {
+            let base_model = loaded.profile.effective.default_model.clone();
+            let base_effort = loaded.profile.effective.default_effort;
+            (
+                node_names,
+                loaded.profile.effective,
+                loaded.profile.system_prompt,
+                base_model,
+                base_effort,
+                base_effort,
+                EffortSource::ProfileFile(loaded.source_path),
+            )
+        }
+        SettingsBase::Current(current) => (
+            current.node_names.clone(),
+            current.profile.clone(),
+            current.system_prompt.clone(),
+            current.model.clone(),
+            current.effort,
+            current.profile.default_effort,
+            EffortSource::SessionSettings,
+        ),
+    };
 
+    let node_names = match cmd_node_names {
+        Some(raw) => lattice_cxp::parse_node_names(&raw)
+            .map_err(|error| ConfigRejection::new(&error.to_string(), auth))?
+            .iter()
+            .map(|name| name.as_str().to_owned())
+            .collect(),
+        None => base_node_names,
+    };
     let model = cmd_model.or_else(|| base_model.clone());
     let (effort, adjustment) = match model.as_ref() {
         None => {
@@ -136,6 +154,7 @@ pub(crate) fn resolve_settings(
 
     Ok((
         SessionSettings {
+            node_names,
             profile,
             system_prompt,
             model,
@@ -190,8 +209,57 @@ mod tests {
     }
 
     #[test]
+    fn resolve_settings_selects_and_validates_node_names() {
+        let existing = SessionSettings {
+            node_names: vec!["local".into()],
+            profile: effective("alpha", None, None),
+            system_prompt: None,
+            model: None,
+            effort: None,
+        };
+        let agent = |name, nodes| {
+            SettingsBase::Agent(loaded_agent(name, None, None, "p", "agent.toml"), nodes)
+        };
+        let new = || agent("alpha", vec![]);
+        let current = || SettingsBase::Current(&existing);
+        let cases = [
+            (new(), None, Some(&[][..])),
+            (new(), Some(&[][..]), Some(&[][..])),
+            (
+                new(),
+                Some(&["notes", "lancet"]),
+                Some(&["lancet", "notes"]),
+            ),
+            (current(), None, Some(&["local"])),
+            (
+                agent("beta", existing.node_names.clone()),
+                None,
+                Some(&["local"]),
+            ),
+            (
+                current(),
+                Some(&["zeta", "alpha"]),
+                Some(&["alpha", "zeta"]),
+            ),
+            (current(), Some(&[]), Some(&[])),
+            (new(), Some(&["notes", "lancet", "notes"]), None),
+        ];
+        for (base, raw, expected) in cases {
+            let nodes = raw.map(|names| names.iter().map(|name| (*name).to_owned()).collect());
+            let result = resolve_settings(base, None, None, nodes, None, |_| unreachable!());
+            match expected {
+                Some(names) => {
+                    assert_eq!(result.unwrap().0.node_names, names, "请求名单为 {raw:?}")
+                }
+                None => assert!(result.is_err(), "应拒绝名单 {raw:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn resolve_settings_covers_adr_0012_effort_branches_and_sources() {
         let existing = SessionSettings {
+            node_names: vec![],
             profile: effective("alpha", Some("local/default"), Some(Low)),
             system_prompt: Some("alpha prompt".into()),
             model: Some(model_ref("local/current")),
@@ -225,13 +293,16 @@ mod tests {
         let cases = [
             SuccessCase {
                 label: "新建会话给出 agent：沿用 [agent].model 与受支持的 [agent].effort",
-                base: SettingsBase::Agent(loaded_agent(
-                    "coder",
-                    Some("local/sonnet"),
-                    Some(Medium),
-                    "coder prompt",
-                    agent_path,
-                )),
+                base: SettingsBase::Agent(
+                    loaded_agent(
+                        "coder",
+                        Some("local/sonnet"),
+                        Some(Medium),
+                        "coder prompt",
+                        agent_path,
+                    ),
+                    vec![],
+                ),
                 model: None,
                 effort: None,
                 supported: &[Low, Medium, High],
@@ -244,13 +315,16 @@ mod tests {
             },
             SuccessCase {
                 label: "给出 agent 同时换模型：当前基准不支持且默认也不支持时调整为空",
-                base: SettingsBase::Agent(loaded_agent(
-                    "coder",
-                    Some("local/sonnet"),
-                    Some(High),
-                    "coder prompt",
-                    agent_path,
-                )),
+                base: SettingsBase::Agent(
+                    loaded_agent(
+                        "coder",
+                        Some("local/sonnet"),
+                        Some(High),
+                        "coder prompt",
+                        agent_path,
+                    ),
+                    vec![],
+                ),
                 model: Some("local/plain"),
                 effort: None,
                 supported: &[],
@@ -337,13 +411,10 @@ mod tests {
             },
             SuccessCase {
                 label: "模型为空且未显式给 effort：照搬基准档位且不查询模型能力",
-                base: SettingsBase::Agent(loaded_agent(
-                    "modeless",
-                    None,
-                    Some(Low),
-                    "p",
-                    agent_path,
-                )),
+                base: SettingsBase::Agent(
+                    loaded_agent("modeless", None, Some(Low), "p", agent_path),
+                    vec![],
+                ),
                 model: None,
                 effort: None,
                 supported: &[],
@@ -362,6 +433,7 @@ mod tests {
                 case.base,
                 case.model.map(model_ref),
                 case.effort,
+                None,
                 None,
                 |target| {
                     queried = Some(target.to_string());
@@ -427,13 +499,10 @@ mod tests {
             },
             ErrorCase {
                 label: "给出 agent 且同模型不支持 [agent].effort 时标明 profile 路径",
-                base: SettingsBase::Agent(loaded_agent(
-                    "coder",
-                    Some("local/sonnet"),
-                    Some(Off),
-                    "p",
-                    agent_path,
-                )),
+                base: SettingsBase::Agent(
+                    loaded_agent("coder", Some("local/sonnet"), Some(Off), "p", agent_path),
+                    vec![],
+                ),
                 model: None,
                 effort: None,
                 query_result: Ok(vec![Low, High]),
@@ -476,6 +545,7 @@ mod tests {
                 case.base,
                 case.model.map(model_ref),
                 case.effort,
+                None,
                 None,
                 |_| case.query_result,
             )

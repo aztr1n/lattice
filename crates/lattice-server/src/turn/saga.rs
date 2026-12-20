@@ -7,6 +7,7 @@ use super::{
     coordinator::{CoordinatorIoError, TurnCoordinator},
     observer::ObserverSink,
     request,
+    tools::Subcalls,
     types::{TurnEvent, TurnRef},
 };
 use lattice_agent::{
@@ -269,6 +270,7 @@ pub(crate) async fn run_coordinator_saga(
                     match worker {
                         Ok(worker) => live.join(worker, cancellation).await?,
                         Err(cause) => Ok(ModelStepAttempt::Stopped {
+                            partial_text: None,
                             cause: if cause == StopCause::Cancelled {
                                 ModelStopCause::Cancelled
                             } else {
@@ -314,12 +316,14 @@ pub(crate) async fn run_coordinator_saga(
                     };
                 }
                 Ok(ModelStepAttempt::Stopped {
+                    partial_text,
                     cause,
                     usage,
                     usage_kind,
                     cost,
                     diagnostic,
                 }) => AttemptStopped {
+                    partial_text,
                     key,
                     origin: origin.clone(),
                     usage,
@@ -342,6 +346,7 @@ pub(crate) async fn run_coordinator_saga(
                 }) => {
                     retry_after = hint;
                     AttemptStopped {
+                        partial_text: None,
                         key,
                         origin: origin.clone(),
                         usage: None,
@@ -359,6 +364,7 @@ pub(crate) async fn run_coordinator_saga(
                     }
                 }
                 Err(ModelStepError::Projection(_)) => AttemptStopped {
+                    partial_text: None,
                     key,
                     origin: origin.clone(),
                     usage: None,
@@ -428,12 +434,14 @@ pub(crate) async fn run_coordinator_saga(
         let usage_kind = reply.usage_kind;
         let cost = reply.cost;
         let origin = reply.origin.clone();
+        let partial_text = reply.message.plain_text();
         let registered = match coordinator.register(reply).await {
             Ok(calls) => calls,
             Err(CoordinatorIoError::Store(StoreError::InvalidInput { .. })) => {
                 let stopped = coordinator
                     .io
                     .stop_attempt(AttemptStopped {
+                        partial_text,
                         key,
                         origin: origin.clone(),
                         usage,
@@ -496,6 +504,12 @@ pub(crate) async fn run_coordinator_saga(
             )
             .await?;
             live.healthy()?;
+            let subcalls = Subcalls::new(
+                coordinator.io.clone(),
+                &started,
+                registered.node,
+                live.observer.clone(),
+            );
             let turn_tools = live.tools.clone();
             let method = call.name.clone();
             let params = call.arguments.clone();
@@ -507,7 +521,14 @@ pub(crate) async fn run_coordinator_saga(
                 .start_execution(
                     async move {
                         turn_tools
-                            .execute(started, &method, params, call_cancel, call_deadline)
+                            .execute(
+                                started,
+                                &method,
+                                params,
+                                subcalls,
+                                call_cancel,
+                                call_deadline,
+                            )
                             .await
                     },
                     live.cancel.clone(),
@@ -520,25 +541,14 @@ pub(crate) async fn run_coordinator_saga(
                         id: binding.invocation_id,
                         name: call.name.clone(),
                     });
-                    match live.join(worker, cancellation).await? {
-                        super::tools::ToolOutcome::Succeeded(value) => {
-                            Ok(ToolReply::Succeeded(value))
-                        }
-                        super::tools::ToolOutcome::Failed(error) => Ok(ToolReply::Failed(error)),
-                        super::tools::ToolOutcome::Cancelled => Ok(ToolReply::Cancelled),
-                        super::tools::ToolOutcome::Indeterminate => Ok(ToolReply::Indeterminate),
-                        super::tools::ToolOutcome::Deadline => Err(DispatchStop::Deadline),
-                    }
+                    live.join(worker, cancellation).await?
                 }
-                Err(cause) => Err(if cause == StopCause::Cancelled {
-                    DispatchStop::Cancelled
-                } else {
-                    DispatchStop::Deadline
-                }),
-            };
-            let reply = match reply {
-                Ok(reply) => reply,
-                Err(stop) => {
+                Err(cause) => {
+                    let stop = if cause == StopCause::Cancelled {
+                        DispatchStop::Cancelled
+                    } else {
+                        DispatchStop::Deadline
+                    };
                     let closed = coordinator
                         .io
                         .close_step(CloseStep::StopExecuting {
@@ -555,7 +565,7 @@ pub(crate) async fn run_coordinator_saga(
                 ResultPayload::Failed(error) => Some(bound_provider_diagnostic(&error.message)),
                 _ => None,
             };
-            let stop = stops_batch(&terminal.result().payload);
+            let stop = terminal.stops_batch();
             coordinator
                 .io
                 .finish_invocation(TerminalInput {

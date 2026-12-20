@@ -187,7 +187,6 @@ async fn backend_with_roots(
                     Some(home),
                     "test-build".to_owned(),
                     roots,
-                    Arc::new(crate::turn::NoTools),
                 );
                 Arc::get_mut(&mut backend)
                     .expect("unshared test backend")
@@ -221,6 +220,7 @@ fn configure_new(dir: &std::path::Path, sid: SessionId) -> ConfigureRequest {
         agent: Some(AgentName::parse("local-test").unwrap()),
         model: None,
         effort: None,
+        node_names: None,
     }
 }
 fn raw_request(dir: &std::path::Path, sid: SessionId) -> TurnRequest {
@@ -777,6 +777,7 @@ async fn seed_round(backend: &Backend, sid: SessionId, fresh: bool) -> TurnId {
                     TurnInput::text("seed".into()).expect("构造测试输入"),
                 )],
                 accepted_at: chrono::Utc::now(),
+                timezone: lattice_session::InputTimeZone::utc_fallback(),
                 config,
                 settings_version,
                 expected_position: None,
@@ -1041,6 +1042,7 @@ async fn slow_observer_reads_latest_entries_suffixes_and_attempt_boundaries() {
         matches!(batch.as_slice(), [ViewUpdate::Text(TextUpdate { offset: 6, segments, .. })] if segments == &[TextSegment::Text { text: "！".into() }])
     );
     io.stop_attempt(AttemptStopped {
+        partial_text: None,
         usage_kind: lattice_conversation::UsageCompleteness::Partial,
         cost: None,
         key,
@@ -1094,6 +1096,7 @@ async fn slow_observer_reads_latest_entries_suffixes_and_attempt_boundaries() {
     // 关闭已提交但变化尚未标记，初次推送必须读到最终节点，旧尝试的文字不能复活。
     let simultaneous = sink.register();
     io.stop_attempt(AttemptStopped {
+        partial_text: None,
         usage_kind: lattice_conversation::UsageCompleteness::Partial,
         cost: None,
         key,
@@ -1857,6 +1860,7 @@ async fn existing_orphan_and_root_use_session_settings_without_mutating_old_node
             agent: Some(AgentName::parse("local-test").unwrap()),
             model: None,
             effort: None,
+            node_names: None,
         })
         .await
         .unwrap();
@@ -2073,12 +2077,7 @@ async fn serve_configured(
         (layout.clone(), layout.clone(), dir.path().to_path_buf());
     let serving = tokio::spawn(async move {
         let exit = serve_with_backend(serving_layout, drain_timeout, stop_rx, move || {
-            let mut backend = Backend::with_tools(
-                backend_layout,
-                Some(home),
-                "test-build".to_owned(),
-                crate::turn::default_tool_executor(),
-            );
+            let mut backend = Backend::new(backend_layout, Some(home), "test-build".to_owned());
             Arc::get_mut(&mut backend)
                 .expect("unshared test backend")
                 .metadata =
@@ -2146,12 +2145,7 @@ async fn serve_holding_lock() -> GatedServe {
             Duration::from_secs(60),
             stop_rx,
             move || {
-                let mut backend = Backend::with_tools(
-                    backend_layout,
-                    Some(home),
-                    "test-build".to_owned(),
-                    crate::turn::default_tool_executor(),
-                );
+                let mut backend = Backend::new(backend_layout, Some(home), "test-build".to_owned());
                 Arc::get_mut(&mut backend)
                     .expect("unshared test backend")
                     .metadata = super::super::metadata::MetadataRefresh::without_network();
@@ -2336,6 +2330,7 @@ async fn symlinked_workspace_path_is_rejected_without_side_effects() {
                 agent: Some(AgentName::parse("local-test").unwrap()),
                 model: None,
                 effort: None,
+                node_names: None,
             })
             .await,
         "configure(Existing)",
@@ -2580,12 +2575,7 @@ async fn final_release_and_socket_removal_share_the_shutdown_deadline() {
         Duration::from_secs(60),
         stop_rx,
         move || {
-            let mut backend = Backend::with_tools(
-                backend_layout,
-                Some(home),
-                "test-build".to_owned(),
-                crate::turn::default_tool_executor(),
-            );
+            let mut backend = Backend::new(backend_layout, Some(home), "test-build".to_owned());
             Arc::get_mut(&mut backend)
                 .expect("unshared test backend")
                 .metadata = super::super::metadata::MetadataRefresh::without_network();

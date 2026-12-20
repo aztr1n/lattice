@@ -6,7 +6,7 @@
 //! Provides fake streaming responses that require no credentials, HTTP clients,
 //! or real model routing. Output is derived deterministically from the user prompt.
 
-use lattice_conversation::{MessageRole, MessageSemantic};
+use lattice_conversation::MessageRole;
 
 use crate::reply::{PartDelta, PartKind, ProtocolEvent};
 use crate::types::{ChatRequest, LlmEvent};
@@ -105,18 +105,6 @@ impl LlmError {
 
 pub type LlmStream = Pin<Box<dyn Stream<Item = LlmEvent> + Send>>;
 
-fn native_text(
-    message: &lattice_conversation::NativeMessage<lattice_conversation::BoundToolCall>,
-) -> String {
-    message
-        .parts
-        .iter()
-        .filter_map(|part| match &part.semantic {
-            MessageSemantic::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect()
-}
 /// A deterministic stub LLM that returns fake chat and stream responses.
 #[derive(Clone, Debug, Default)]
 pub struct StubLlm;
@@ -129,14 +117,14 @@ impl StubLlm {
     /// Return a fake streaming response as a boxed stream of [`LlmEvent`] values.
     pub fn stream(&self, request: ChatRequest) -> Result<LlmStream, LlmError> {
         let last_user_msg = request
-            .messages
+            .history
             .iter()
             .rev()
             .find_map(|item| match item {
-                lattice_conversation::ConversationItem::Message(message)
+                lattice_conversation::ConversationItemRef::Message(message)
                     if message.role == MessageRole::User =>
                 {
-                    Some(native_text(message))
+                    Some(message.plain_text().unwrap_or_default())
                 }
                 _ => None,
             })

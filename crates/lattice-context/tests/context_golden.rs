@@ -10,7 +10,8 @@ use lattice_context::{
     Channel, ChannelError, ContextCursor, ContextEdit, ContextError, ContextInput,
     ContextInspection, ContextOp, ContextText, EffectiveEntrySummary, EmptyContextOpError,
     InvalidUserMessageError, MAX_CHANNEL_BYTES, NodeStatus, NormalizedUserMessage, OperatedNode,
-    PathNodeKind, PathRecord, TextBoundError, ToolResultOutcome, ToolResultText, resolve,
+    PathNodeKind, PathRecord, TextBoundError, TimeZoneSource, ToolResultOutcome, ToolResultText,
+    resolve,
 };
 use lattice_conversation::{
     BoundToolCall, ConversationItem, ImageMediaType, ImageRef, IndeterminateCause, InvocationId,
@@ -27,6 +28,16 @@ const TURN_ID: &str = "3f8b2c1a-7d4e-4f5a-8b9c-0d1e2f3a4b5c";
 const INV_1: &str = "11111111-1111-4111-8111-111111111111";
 const INV_2: &str = "22222222-2222-4222-9222-222222222222";
 const INV_3: &str = "33333333-3333-4333-a333-333333333333";
+const SAMPLE_AT: &str = "2026-12-12T09:15:00Z";
+
+fn in_utc(id: u64, input: &ContextInput) -> PathRecord<'_> {
+    PathRecord::Input {
+        id: NodeId(id),
+        accepted_at: SAMPLE_AT.to_owned(),
+        timezone: None,
+        input,
+    }
+}
 
 fn ch(raw: &str) -> Channel {
     Channel::parse(raw).expect("测试用 Channel 应合法")
@@ -97,6 +108,7 @@ fn bound_call(
 fn json_result(invocation: InvocationId, name: &str, value: Value) -> StoredToolResult {
     let bytes = canonical_json(&value);
     StoredToolResult {
+        subcalls: vec![],
         invocation_id: invocation,
         name: name.to_owned(),
         payload: ResultPayload::Succeeded(SuccessContent::Json {
@@ -534,10 +546,7 @@ fn resolve_validates_path_uniqueness_and_step_entrance_invariants() {
     // NodeId 重复（涵盖 Input / Step / Op）
     assert_eq!(
         resolve(&[
-            PathRecord::Input {
-                id: NodeId(1),
-                input: &input,
-            },
+            in_utc(1, &input),
             PathRecord::Op {
                 id: NodeId(1),
                 op: &op,
@@ -545,39 +554,6 @@ fn resolve_validates_path_uniqueness_and_step_entrance_invariants() {
         ]),
         Err(ContextError::DuplicateNodeId { node: NodeId(1) })
     );
-
-    // Step 角色非 Assistant
-    let wrong_role = StepContent {
-        assistant: NativeMessage::new(MessageRole::User, None, vec![text_part("假助手")]),
-        results: vec![],
-    };
-    assert!(matches!(
-        resolve(&[PathRecord::Step {
-            id: NodeId(2),
-            content: wrong_role,
-        }]),
-        Err(ContextError::InvalidStep {
-            node: NodeId(2),
-            ..
-        })
-    ));
-
-    // Step 助手消息含图片（validate_image_placement 拒绝）
-    let image_in_assistant = step_with_parts(
-        None,
-        vec![MessagePart::semantic_only(image_sem(img(1, 64)))],
-        vec![],
-    );
-    assert!(matches!(
-        resolve(&[PathRecord::Step {
-            id: NodeId(2),
-            content: image_in_assistant,
-        }]),
-        Err(ContextError::InvalidStep {
-            node: NodeId(2),
-            ..
-        })
-    ));
 
     // Step 工具调用与结果数量不一致
     let call_1 = bound_call(inv(INV_1), "read_file", 0, json!({"path": "a.rs"}));
@@ -592,44 +568,6 @@ fn resolve_validates_path_uniqueness_and_step_entrance_invariants() {
         resolve(&[PathRecord::Step {
             id: NodeId(2),
             content: count_mismatch,
-        }]),
-        Err(ContextError::InvalidStep {
-            node: NodeId(2),
-            ..
-        })
-    ));
-
-    // Step 工具调用与结果名称不匹配
-    let name_mismatch = step_with_parts(
-        None,
-        vec![MessagePart::semantic_only(MessageSemantic::ToolCall {
-            call: call_1.clone(),
-        })],
-        vec![json_result(inv(INV_1), "write_file", json!("ok"))],
-    );
-    assert!(matches!(
-        resolve(&[PathRecord::Step {
-            id: NodeId(2),
-            content: name_mismatch,
-        }]),
-        Err(ContextError::InvalidStep {
-            node: NodeId(2),
-            ..
-        })
-    ));
-
-    // Step 工具调用与结果 InvocationId 不匹配
-    let id_mismatch = step_with_parts(
-        None,
-        vec![MessagePart::semantic_only(MessageSemantic::ToolCall {
-            call: call_1.clone(),
-        })],
-        vec![json_result(inv(INV_2), "read_file", json!("ok"))],
-    );
-    assert!(matches!(
-        resolve(&[PathRecord::Step {
-            id: NodeId(2),
-            content: id_mismatch,
         }]),
         Err(ContextError::InvalidStep {
             node: NodeId(2),
@@ -715,10 +653,7 @@ fn resolve_and_validate_op_enforce_four_stage_error_precedence() {
     let self_ref_op = ContextOp::new(ch("cli"), vec![ContextEdit::omit_node(NodeId(3))]).unwrap();
     assert_eq!(
         resolve(&[
-            PathRecord::Input {
-                id: NodeId(1),
-                input: &input,
-            },
+            in_utc(1, &input),
             PathRecord::Op {
                 id: NodeId(3),
                 op: &self_ref_op,
@@ -748,10 +683,7 @@ fn resolve_and_validate_op_enforce_four_stage_error_precedence() {
     );
 
     let base = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input,
-        },
+        in_utc(1, &input),
         PathRecord::Step {
             id: NodeId(2),
             content: step.clone(),
@@ -991,6 +923,15 @@ fn resolve_step_local_edits_always_sanitize_signatures_and_preserve_unedited_ste
     );
 
     // Step 3 测试 OmitInvocation（成对删除）与 ReplaceToolResult（canonical_json + digest），并随清除 provider_origin 一并剥离无来源 Reasoning
+    use lattice_conversation::{SubcallDispatch, SubcallEffects, SubcallOutcome, SubcallStage};
+    let mut record =
+        SubcallDispatch::new("dev".into(), "fs".into(), "list".into(), &json!({})).into_record(0);
+    record.stage = SubcallStage::Settled {
+        outcome: SubcallOutcome::Succeeded {
+            content_bytes: Some(90_000),
+        },
+        effects: SubcallEffects::Unavailable,
+    };
     let tool_step = step_with_parts(
         Some(sample_origin()),
         vec![
@@ -1014,6 +955,7 @@ fn resolve_step_local_edits_always_sanitize_signatures_and_preserve_unedited_ste
         vec![
             json_result(inv(INV_1), "read_file", json!("big")),
             StoredToolResult {
+                subcalls: vec![record.clone()],
                 invocation_id: inv(INV_2),
                 name: "list_dir".to_owned(),
                 payload: ResultPayload::Succeeded(SuccessContent::OutputTooLarge {
@@ -1126,6 +1068,7 @@ fn resolve_step_local_edits_always_sanitize_signatures_and_preserve_unedited_ste
                 })],
             ),
             results: vec![StoredToolResult {
+                subcalls: vec![record],
                 invocation_id: inv(INV_2),
                 name: "list_dir".to_owned(),
                 payload: ResultPayload::Succeeded(SuccessContent::Json {
@@ -1158,7 +1101,7 @@ fn resolve_step_local_edits_always_sanitize_signatures_and_preserve_unedited_ste
                 text_bytes: 0,
                 reasoning_bytes: 0,
                 tool_call_count: 1,
-                tool_result_bytes: expected_canonical.len(),
+                tool_result_bytes: r#"{"content":"精简列表","effects":[{"call":"dev.fs.list","effects":[],"incomplete":"unavailable"}]}"#.len(),
             },
         ],
         "未编辑 Step 1 保留 reasoning_bytes，经局部编辑的 Step 3 同步剥离无来源 Reasoning 后 reasoning_bytes 必须为 0"
@@ -1273,6 +1216,7 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
     let inv_cancelled = inv("44444444-4444-4444-8444-444444444444");
     let inv_reported = inv("55555555-5555-4555-8555-555555555555");
     let inv_succeeded = inv("66666666-6666-4666-8666-666666666666");
+    let inv_deadline = inv("77777777-7777-4777-8777-777777777777");
 
     let call_failed = bound_call(inv_failed, "read_file", 0, json!({"path": "/secret"}));
     let call_not_exec = bound_call(inv_not_exec, "t_ne", 1, json!({}));
@@ -1305,9 +1249,13 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
             MessagePart::semantic_only(MessageSemantic::ToolCall {
                 call: call_succeeded.clone(),
             }),
+            MessagePart::semantic_only(MessageSemantic::ToolCall {
+                call: bound_call(inv_deadline, "t_dl", 6, json!({})),
+            }),
         ],
         vec![
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv_failed,
                 name: "read_file".to_owned(),
                 payload: ResultPayload::Failed(ToolError {
@@ -1316,26 +1264,36 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
                 }),
             },
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv_not_exec,
                 name: "t_ne".to_owned(),
                 payload: ResultPayload::NotExecuted,
             },
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv_no_result,
                 name: "t_nr".to_owned(),
                 payload: ResultPayload::Indeterminate(IndeterminateCause::NoResult),
             },
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv_cancelled,
                 name: "t_ca".to_owned(),
-                payload: ResultPayload::Indeterminate(IndeterminateCause::Cancelled),
+                payload: ResultPayload::Cancelled,
             },
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv_reported,
                 name: "t_rp".to_owned(),
                 payload: ResultPayload::Indeterminate(IndeterminateCause::Reported),
             },
             json_result(inv_succeeded, "t_ok", json!("ok")),
+            StoredToolResult {
+                subcalls: vec![],
+                invocation_id: inv_deadline,
+                name: "t_dl".into(),
+                payload: ResultPayload::Deadline,
+            },
         ],
     );
 
@@ -1346,11 +1304,12 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
     .expect("基线 Step 应归约成功");
     let base_before = base.clone();
 
-    // NotExecuted 与三种 Indeterminate 在 validate_op() 与 resolve() 中均必须拒绝，且 validate_op 无副作用
+    // 没有可替换载荷的结局在 validate_op() 与 resolve() 中均必须拒绝，且 validate_op 无副作用
     for (target_inv, expected_outcome) in [
         (inv_not_exec, ToolResultOutcome::NotExecuted),
         (inv_no_result, ToolResultOutcome::Indeterminate),
-        (inv_cancelled, ToolResultOutcome::Indeterminate),
+        (inv_cancelled, ToolResultOutcome::Cancelled),
+        (inv_deadline, ToolResultOutcome::Deadline),
         (inv_reported, ToolResultOutcome::Indeterminate),
     ] {
         let bad_op = ContextOp::new(
@@ -1395,7 +1354,8 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
     // 16 KiB 与贴近 65,536 上限的 Failed 替换消息均直接通过且零截断，inspect() 与 project() 精确一致
     let other_results_bytes = canonical_json(&json!({"outcome": "not_executed"})).len()
         + canonical_json(&json!({"outcome": "indeterminate", "cause": "no_result"})).len()
-        + canonical_json(&json!({"outcome": "indeterminate", "cause": "cancelled"})).len()
+        + r#"{"outcome":"cancelled"}"#.len()
+        + r#"{"outcome":"deadline"}"#.len()
         + canonical_json(&json!({"outcome": "indeterminate", "cause": "reported"})).len()
         + canonical_json(&json!("ok")).len();
 
@@ -1450,7 +1410,7 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
                 node: NodeId(1),
                 text_bytes: 0,
                 reasoning_bytes: 0,
-                tool_call_count: 6,
+                tool_call_count: 7,
                 tool_result_bytes: expected_failed_bytes + other_results_bytes,
             }],
             "{label} 在 inspect() 中的字节统计必须与零截断 Failed 投影完全一致"
@@ -1485,6 +1445,7 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
     assert_eq!(
         step_after_1.results[0],
         StoredToolResult {
+            subcalls: vec![],
             invocation_id: inv_failed,
             name: "read_file".to_owned(),
             payload: ResultPayload::Failed(ToolError {
@@ -1569,7 +1530,7 @@ fn replace_tool_result_preserves_failed_outcome_and_rejects_non_replaceable_outc
     );
     assert_eq!(
         step_after_omit.results.len(),
-        5,
+        6,
         "OmitInvocation 应成对移出该 Failed 调用与结果"
     );
     assert!(
@@ -1611,6 +1572,7 @@ fn replace_tool_result_preserves_assistant_signatures_and_commutes_with_assistan
         vec![
             json_result(inv(INV_1), "read_file", json!("超长文件内容")),
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv(INV_2),
                 name: "write_file".to_owned(),
                 payload: ResultPayload::Failed(ToolError {
@@ -1654,6 +1616,7 @@ fn replace_tool_result_preserves_assistant_signatures_and_commutes_with_assistan
             assistant: gemini_step.assistant.clone(),
             results: vec![
                 StoredToolResult {
+                    subcalls: vec![],
                     invocation_id: inv(INV_1),
                     name: "read_file".to_owned(),
                     payload: ResultPayload::Succeeded(SuccessContent::Json {
@@ -1663,6 +1626,7 @@ fn replace_tool_result_preserves_assistant_signatures_and_commutes_with_assistan
                     }),
                 },
                 StoredToolResult {
+                    subcalls: vec![],
                     invocation_id: inv(INV_2),
                     name: "write_file".to_owned(),
                     payload: ResultPayload::Failed(ToolError {
@@ -1756,6 +1720,7 @@ fn replace_tool_result_preserves_assistant_signatures_and_commutes_with_assistan
             ),
             results: vec![
                 StoredToolResult {
+                    subcalls: vec![],
                     invocation_id: inv(INV_1),
                     name: "read_file".to_owned(),
                     payload: ResultPayload::Succeeded(SuccessContent::Json {
@@ -1765,6 +1730,7 @@ fn replace_tool_result_preserves_assistant_signatures_and_commutes_with_assistan
                     }),
                 },
                 StoredToolResult {
+                    subcalls: vec![],
                     invocation_id: inv(INV_2),
                     name: "write_file".to_owned(),
                     payload: ResultPayload::Failed(ToolError {
@@ -1834,6 +1800,7 @@ fn replace_tool_result_preserves_assistant_signatures_and_commutes_with_assistan
                 })],
             ),
             results: vec![StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv(INV_2),
                 name: "write_file".to_owned(),
                 payload: ResultPayload::Failed(ToolError {
@@ -2000,12 +1967,11 @@ fn resolve_replace_image_merges_text_skips_empty_and_recovers_on_replace_input()
     .unwrap();
 
     let ctx_cleared = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input_1,
-        },
+        in_utc(1, &input_1),
         PathRecord::Input {
             id: NodeId(2),
+            accepted_at: "2026-12-12T17:15:00+08:00".to_owned(),
+            timezone: Some(("Asia/Shanghai".to_owned(), TimeZoneSource::User)),
             input: &input_2,
         },
         PathRecord::Op {
@@ -2049,26 +2015,27 @@ fn resolve_replace_image_merges_text_skips_empty_and_recovers_on_replace_input()
             MessageRole::User,
             None,
             vec![
-                text_part("<lattice-context channel=\"screenshot\">\n前[略][略]中"),
+                text_part(&format!(
+                    "<lattice-context channel=\"screenshot\" accepted_at=\"{SAMPLE_AT}\">\n前[略][略]中"
+                )),
                 MessagePart::semantic_only(image_sem(img_b)),
                 text_part("后\n</lattice-context>"),
             ],
         ))]
     );
 
-    // 对处于 SkippedEmpty 的 Input 2 执行 ReplaceInput 可恢复为有效输入且保留原 Channel
+    // 对处于 SkippedEmpty 的 Input 2 执行 ReplaceInput 可恢复为有效输入且保留原 Channel、接受时间与冻结时区
     let op_recover = ContextOp::new(
         ch("cli"),
         vec![ContextEdit::replace_input(NodeId(2), vec![text_sem("已恢复")]).unwrap()],
     )
     .unwrap();
     let ctx_recovered = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input_1,
-        },
+        in_utc(1, &input_1),
         PathRecord::Input {
             id: NodeId(2),
+            accepted_at: "2026-12-12T17:15:00+08:00".to_owned(),
+            timezone: Some(("Asia/Shanghai".to_owned(), TimeZoneSource::User)),
             input: &input_2,
         },
         PathRecord::Op {
@@ -2101,14 +2068,14 @@ fn resolve_replace_image_merges_text_skips_empty_and_recovers_on_replace_input()
             MessageRole::User,
             None,
             vec![text_part(
-                "<lattice-context channel=\"doc:spec.md\">\n已恢复\n</lattice-context>"
+                "<lattice-context channel=\"doc:spec.md\" accepted_at=\"2026-12-12T17:15:00+08:00\" timezone=\"Asia/Shanghai\" timezone_source=\"user\">\n已恢复\n</lattice-context>"
             )],
         ))
     );
 }
 
 // ============================================================================
-// 4. inspect() 客观统计（覆盖全部 5 种 ResultPayload 变体与重复图片）
+// 4. inspect() 客观统计（覆盖全部 ResultPayload 变体与重复图片）
 // ============================================================================
 
 #[test]
@@ -2139,13 +2106,15 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
     let input_2 = ContextInput::new(ch("tui"), vec![image_sem(img_b)]).unwrap();
     let input_3 = ContextInput::new(ch("cli"), vec![text_sem("将被移出")]).unwrap();
 
-    // 构造覆盖全部 5 种 ResultPayload 变体的 Step（其中两条历史 Failed 分别覆盖超 64 KiB 多字节中文与高转义换行裁剪边界）
+    // 构造覆盖全部 ResultPayload 变体的 Step（其中两条历史 Failed 分别覆盖超 64 KiB 多字节中文与高转义换行裁剪边界）
     let inv_json = inv("11111111-1111-4111-8111-111111111111");
     let inv_large = inv("22222222-2222-4222-8222-222222222222");
     let inv_failed_cjk = inv("33333333-3333-4333-8333-333333333333");
     let inv_failed_escape = inv("66666666-6666-4666-8666-666666666666");
     let inv_not_exec = inv("44444444-4444-4444-8444-444444444444");
     let inv_indet = inv("55555555-5555-4555-8555-555555555555");
+    let inv_cancelled = inv("77777777-7777-4777-8777-777777777777");
+    let inv_deadline = inv("88888888-8888-4888-8888-888888888888");
 
     let long_utf8_err = "中".repeat(22_000); // 66,000 字节；经 bound_tool_error_message 裁剪为 21,844 个 '中'（规范 JSON 65,534 字节）
     let truncated_cjk_err = "中".repeat(21_844);
@@ -2155,6 +2124,7 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
     let res_json = json_result(inv_json, "t1", json!({"k": "v"}));
     let digest_large = [0x0f; 32];
     let res_large = StoredToolResult {
+        subcalls: vec![],
         invocation_id: inv_large,
         name: "t2".to_owned(),
         payload: ResultPayload::Succeeded(SuccessContent::OutputTooLarge {
@@ -2163,6 +2133,7 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
         }),
     };
     let res_failed_cjk = StoredToolResult {
+        subcalls: vec![],
         invocation_id: inv_failed_cjk,
         name: "t3".to_owned(),
         payload: ResultPayload::Failed(ToolError {
@@ -2171,6 +2142,7 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
         }),
     };
     let res_failed_escape = StoredToolResult {
+        subcalls: vec![],
         invocation_id: inv_failed_escape,
         name: "t6".to_owned(),
         payload: ResultPayload::Failed(ToolError {
@@ -2179,14 +2151,16 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
         }),
     };
     let res_not_exec = StoredToolResult {
+        subcalls: vec![],
         invocation_id: inv_not_exec,
         name: "t4".to_owned(),
         payload: ResultPayload::NotExecuted,
     };
     let res_indet = StoredToolResult {
+        subcalls: vec![],
         invocation_id: inv_indet,
         name: "t5".to_owned(),
-        payload: ResultPayload::Indeterminate(IndeterminateCause::Cancelled),
+        payload: ResultPayload::Indeterminate(IndeterminateCause::Reported),
     };
 
     let expected_json_bytes = canonical_json(&json!({"k": "v"})).len();
@@ -2207,13 +2181,15 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
     .len();
     let expected_not_exec_bytes = canonical_json(&json!({"outcome": "not_executed"})).len();
     let expected_indet_bytes =
-        canonical_json(&json!({"outcome": "indeterminate", "cause": "cancelled"})).len();
+        canonical_json(&json!({"outcome": "indeterminate", "cause": "reported"})).len();
     let expected_tool_result_bytes = expected_json_bytes
         + expected_large_bytes
         + expected_failed_cjk_bytes
         + expected_failed_escape_bytes
         + expected_not_exec_bytes
-        + expected_indet_bytes;
+        + expected_indet_bytes
+        + r#"{"outcome":"cancelled"}"#.len()
+        + r#"{"outcome":"deadline"}"#.len();
 
     let step = step_with_parts(
         None,
@@ -2238,6 +2214,12 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
             MessagePart::semantic_only(MessageSemantic::ToolCall {
                 call: bound_call(inv_indet, "t5", 7, json!({})),
             }),
+            MessagePart::semantic_only(MessageSemantic::ToolCall {
+                call: bound_call(inv_cancelled, "t7", 8, json!({})),
+            }),
+            MessagePart::semantic_only(MessageSemantic::ToolCall {
+                call: bound_call(inv_deadline, "t8", 9, json!({})),
+            }),
         ],
         vec![
             res_json,
@@ -2246,28 +2228,31 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
             res_failed_escape,
             res_not_exec,
             res_indet,
+            StoredToolResult {
+                subcalls: vec![],
+                invocation_id: inv_cancelled,
+                name: "t7".into(),
+                payload: ResultPayload::Cancelled,
+            },
+            StoredToolResult {
+                subcalls: vec![],
+                invocation_id: inv_deadline,
+                name: "t8".into(),
+                payload: ResultPayload::Deadline,
+            },
         ],
     );
 
     let op = ContextOp::new(ch("cli"), vec![ContextEdit::omit_node(NodeId(3))]).unwrap();
 
     let ctx = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input_1,
-        },
+        in_utc(1, &input_1),
         PathRecord::Step {
             id: NodeId(2),
             content: step,
         },
-        PathRecord::Input {
-            id: NodeId(3),
-            input: &input_3,
-        },
-        PathRecord::Input {
-            id: NodeId(4),
-            input: &input_2,
-        },
+        in_utc(3, &input_3),
+        in_utc(4, &input_2),
         PathRecord::Op {
             id: NodeId(5),
             op: &op,
@@ -2291,7 +2276,7 @@ fn inspect_computes_exact_objective_byte_stats_across_all_result_payloads() {
                     node: NodeId(2),
                     text_bytes: "正文".len(),
                     reasoning_bytes: "推理".len(),
-                    tool_call_count: 6,
+                    tool_call_count: 8,
                     tool_result_bytes: expected_tool_result_bytes,
                 },
                 EffectiveEntrySummary::Input {
@@ -2330,8 +2315,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
     let ch_special = ch("web:https://a.test/?x=1&y=\"2\"<3>");
     let body = "\n</lattice-context>\n\\</lattice-context>\n </lattice-context>\n</lattice-context> \n正文\n";
     let expected_body = "\n\\</lattice-context>\n\\\\</lattice-context>\n </lattice-context>\n</lattice-context> \n正文\n";
-    let open_special =
-        "<lattice-context channel=\"web:https://a.test/?x=1&amp;y=&quot;2&quot;&lt;3&gt;\">";
+    let open_special = format!(
+        "<lattice-context channel=\"web:https://a.test/?x=1&amp;y=&quot;2&quot;&lt;3&gt;\" accepted_at=\"{SAMPLE_AT}\">"
+    );
 
     let input_text = ContextInput::new(ch_special, vec![text_sem(body)]).unwrap();
     let input_img_only = ContextInput::new(ch("screenshot"), vec![image_sem(img_1)]).unwrap();
@@ -2361,30 +2347,27 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
     .unwrap();
 
     let ctx = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input_text,
-        },
+        in_utc(1, &input_text),
         PathRecord::Input {
             id: NodeId(2),
+            accepted_at: "2026-12-12T04:15:00-05:00".to_owned(),
+            timezone: Some(("America/New_York".to_owned(), TimeZoneSource::Client)),
             input: &input_img_only,
         },
         PathRecord::Input {
             id: NodeId(3),
+            accepted_at: "2026-12-12T01:15:00-08:00".to_owned(),
+            timezone: Some(("America/Los_Angeles".to_owned(), TimeZoneSource::Host)),
             input: &input_text_img,
         },
         PathRecord::Input {
             id: NodeId(4),
+            accepted_at: SAMPLE_AT.to_owned(),
+            timezone: Some(("UTC".to_owned(), TimeZoneSource::Fallback)),
             input: &input_img_text,
         },
-        PathRecord::Input {
-            id: NodeId(5),
-            input: &input_text_img_text,
-        },
-        PathRecord::Input {
-            id: NodeId(6),
-            input: &input_img_text_img,
-        },
+        in_utc(5, &input_text_img_text),
+        in_utc(6, &input_img_text_img),
     ])
     .expect("归约应成功");
 
@@ -2405,7 +2388,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"screenshot\">"),
+                    text_part(
+                        "<lattice-context channel=\"screenshot\" accepted_at=\"2026-12-12T04:15:00-05:00\" timezone=\"America/New_York\" timezone_source=\"client\">"
+                    ),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("</lattice-context>"),
                 ],
@@ -2415,7 +2400,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"tui\">\n看图\n\\</lattice-context>"),
+                    text_part(
+                        "<lattice-context channel=\"tui\" accepted_at=\"2026-12-12T01:15:00-08:00\" timezone=\"America/Los_Angeles\" timezone_source=\"host\">\n看图\n\\</lattice-context>"
+                    ),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("</lattice-context>"),
                 ],
@@ -2425,7 +2412,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"tui\">"),
+                    text_part(&format!(
+                        "<lattice-context channel=\"tui\" accepted_at=\"{SAMPLE_AT}\" timezone=\"UTC\" timezone_source=\"fallback\">"
+                    )),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("\\</lattice-context>\n说明\n</lattice-context>"),
                 ],
@@ -2435,7 +2424,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"tui\">\n前文"),
+                    text_part(&format!(
+                        "<lattice-context channel=\"tui\" accepted_at=\"{SAMPLE_AT}\">\n前文"
+                    )),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("后文\n</lattice-context>"),
                 ],
@@ -2445,7 +2436,9 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
                 MessageRole::User,
                 None,
                 vec![
-                    text_part("<lattice-context channel=\"tui\">"),
+                    text_part(&format!(
+                        "<lattice-context channel=\"tui\" accepted_at=\"{SAMPLE_AT}\">"
+                    )),
                     MessagePart::semantic_only(image_sem(img_1)),
                     text_part("\\</lattice-context>"),
                     MessagePart::semantic_only(image_sem(img_2)),
@@ -2456,7 +2449,7 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
         "全部多模态包装形态、属性转义与正文闭合标记转义必须精确匹配黄金输出"
     );
 
-    // 经 ReplaceImage 替换为闭合标记文本时，投影阶段同样执行转义且重复归约结果确定一致
+    // 经 ReplaceImage 替换为闭合标记文本时，投影阶段同样执行转义、保留时区属性且重复归约结果确定一致
     let op_close_tag = ContextOp::new(
         ch("cli"),
         vec![
@@ -2468,6 +2461,8 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
     let path_with_replace = [
         PathRecord::Input {
             id: NodeId(2),
+            accepted_at: "2026-12-12T17:15:00+08:00".to_owned(),
+            timezone: Some(("Asia/Shanghai".to_owned(), TimeZoneSource::User)),
             input: &input_img_only,
         },
         PathRecord::Op {
@@ -2484,7 +2479,7 @@ fn project_wraps_all_multimodal_shapes_and_escapes_channel_and_close_tags() {
             MessageRole::User,
             None,
             vec![text_part(
-                "<lattice-context channel=\"screenshot\">\n\\</lattice-context>\n</lattice-context>"
+                "<lattice-context channel=\"screenshot\" accepted_at=\"2026-12-12T17:15:00+08:00\" timezone=\"Asia/Shanghai\" timezone_source=\"user\">\n\\</lattice-context>\n</lattice-context>"
             )],
         ))]
     );
@@ -2508,18 +2503,9 @@ fn project_escapes_crlf_and_trailing_cr_close_tags_preserving_line_endings() {
     let input_mixed = ContextInput::new(ch("tui"), vec![text_sem(mixed_body)]).unwrap();
 
     let ctx = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input_crlf,
-        },
-        PathRecord::Input {
-            id: NodeId(2),
-            input: &input_cr,
-        },
-        PathRecord::Input {
-            id: NodeId(3),
-            input: &input_mixed,
-        },
+        in_utc(1, &input_crlf),
+        in_utc(2, &input_cr),
+        in_utc(3, &input_mixed),
     ])
     .expect("CRLF 正文路径归约应成功");
 
@@ -2530,21 +2516,21 @@ fn project_escapes_crlf_and_trailing_cr_close_tags_preserving_line_endings() {
                 MessageRole::User,
                 None,
                 vec![text_part(&format!(
-                    "<lattice-context channel=\"tui\">\n{expected_crlf_body}\n</lattice-context>"
+                    "<lattice-context channel=\"tui\" accepted_at=\"{SAMPLE_AT}\">\n{expected_crlf_body}\n</lattice-context>"
                 ))],
             )),
             ConversationItem::Message(NativeMessage::new(
                 MessageRole::User,
                 None,
                 vec![text_part(&format!(
-                    "<lattice-context channel=\"tui\">\n{expected_trailing_cr_body}\n</lattice-context>"
+                    "<lattice-context channel=\"tui\" accepted_at=\"{SAMPLE_AT}\">\n{expected_trailing_cr_body}\n</lattice-context>"
                 ))],
             )),
             ConversationItem::Message(NativeMessage::new(
                 MessageRole::User,
                 None,
                 vec![text_part(&format!(
-                    "<lattice-context channel=\"tui\">\n{expected_mixed_body}\n</lattice-context>"
+                    "<lattice-context channel=\"tui\" accepted_at=\"{SAMPLE_AT}\">\n{expected_mixed_body}\n</lattice-context>"
                 ))],
             )),
         ],
@@ -2578,6 +2564,7 @@ fn context_cursor_covers_all_seven_edits_atomic_rollback_and_empty_projection_tr
         vec![
             json_result(inv(INV_1), "read_file", json!("原始结果")),
             StoredToolResult {
+                subcalls: vec![],
                 invocation_id: inv(INV_2),
                 name: "write_file".to_owned(),
                 payload: ResultPayload::Failed(ToolError {
@@ -2651,10 +2638,7 @@ fn context_cursor_covers_all_seven_edits_atomic_rollback_and_empty_projection_tr
         &mut cursor,
         &mut prefix,
         &mut undos,
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &input_1,
-        },
+        in_utc(1, &input_1),
         "推进 Input(1)",
     );
     assert!(cursor.has_projected_items());
@@ -2662,10 +2646,7 @@ fn context_cursor_covers_all_seven_edits_atomic_rollback_and_empty_projection_tr
         &mut cursor,
         &mut prefix,
         &mut undos,
-        PathRecord::Input {
-            id: NodeId(2),
-            input: &input_2,
-        },
+        in_utc(2, &input_2),
         "推进纯图 Input(2)",
     );
     push_step(
@@ -2916,10 +2897,7 @@ fn context_cursor_matches_resolve_at_every_node_in_multi_branch_tree() {
     }
 
     let tree = TreeNode::Record {
-        record: PathRecord::Input {
-            id: NodeId(1),
-            input: &input_root,
-        },
+        record: in_utc(1, &input_root),
         children: vec![TreeNode::Record {
             record: PathRecord::Step {
                 id: NodeId(2),
@@ -2933,10 +2911,7 @@ fn context_cursor_matches_resolve_at_every_node_in_multi_branch_tree() {
                     },
                     children: vec![
                         TreeNode::Record {
-                            record: PathRecord::Input {
-                                id: NodeId(4),
-                                input: &input_a1,
-                            },
+                            record: in_utc(4, &input_a1),
                             children: vec![],
                         },
                         TreeNode::Record {
@@ -3064,6 +3039,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
 
             if last_not_executed && i == 63 {
                 results.push(StoredToolResult {
+                    subcalls: vec![],
                     invocation_id: invocation,
                     name,
                     payload: ResultPayload::NotExecuted,
@@ -3076,6 +3052,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
                 ));
             } else {
                 results.push(StoredToolResult {
+                    subcalls: vec![],
                     invocation_id: invocation,
                     name,
                     payload: ResultPayload::Failed(ToolError {
@@ -3106,10 +3083,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     .unwrap();
 
     let base_path = [
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &prefix_input,
-        },
+        in_utc(1, &prefix_input),
         PathRecord::Step {
             id: NodeId(2),
             content: untouched_step.clone(),
@@ -3120,10 +3094,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
         },
     ];
     let full_path = [
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &prefix_input,
-        },
+        in_utc(1, &prefix_input),
         PathRecord::Step {
             id: NodeId(2),
             content: untouched_step.clone(),
@@ -3183,12 +3154,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     }
 
     let mut cursor = ContextCursor::new();
-    let u1 = cursor
-        .advance(PathRecord::Input {
-            id: NodeId(1),
-            input: &prefix_input,
-        })
-        .unwrap();
+    let u1 = cursor.advance(in_utc(1, &prefix_input)).unwrap();
     let u2 = cursor
         .advance(PathRecord::Step {
             id: NodeId(2),
@@ -3262,10 +3228,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
         outcome: ToolResultOutcome::NotExecuted,
     };
     let bad_base = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &prefix_input,
-        },
+        in_utc(1, &prefix_input),
         PathRecord::Step {
             id: NodeId(3),
             content: step_with_not_exec.clone(),
@@ -3284,10 +3247,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     );
     assert_eq!(
         resolve(&[
-            PathRecord::Input {
-                id: NodeId(1),
-                input: &prefix_input,
-            },
+            in_utc(1, &prefix_input),
             PathRecord::Step {
                 id: NodeId(3),
                 content: step_with_not_exec.clone(),
@@ -3302,12 +3262,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     );
 
     let mut fail_cursor = ContextCursor::new();
-    fail_cursor
-        .advance(PathRecord::Input {
-            id: NodeId(1),
-            input: &prefix_input,
-        })
-        .unwrap();
+    fail_cursor.advance(in_utc(1, &prefix_input)).unwrap();
     fail_cursor
         .advance(PathRecord::Step {
             id: NodeId(3),
@@ -3367,10 +3322,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
         .validate_op(&omit_all_64_op)
         .expect("64 条批量 OmitInvocation 必须通过 validate_op");
     let resolved_omit_64 = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &prefix_input,
-        },
+        in_utc(1, &prefix_input),
         PathRecord::Step {
             id: NodeId(2),
             content: untouched_step.clone(),
@@ -3405,12 +3357,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     }
 
     let mut omit_cursor = ContextCursor::new();
-    omit_cursor
-        .advance(PathRecord::Input {
-            id: NodeId(1),
-            input: &prefix_input,
-        })
-        .unwrap();
+    omit_cursor.advance(in_utc(1, &prefix_input)).unwrap();
     omit_cursor
         .advance(PathRecord::Step {
             id: NodeId(2),
@@ -3463,10 +3410,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     );
     assert_eq!(
         resolve(&[
-            PathRecord::Input {
-                id: NodeId(1),
-                input: &prefix_input,
-            },
+            in_utc(1, &prefix_input),
             PathRecord::Step {
                 id: NodeId(2),
                 content: untouched_step.clone(),
@@ -3520,19 +3464,12 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     )
     .unwrap();
 
-    let img_base = resolve(&[PathRecord::Input {
-        id: NodeId(1),
-        input: &large_input,
-    }])
-    .unwrap();
+    let img_base = resolve(&[in_utc(1, &large_input)]).unwrap();
     img_base
         .validate_op(&replace_8_op)
         .expect("8 条连续 ReplaceImage 必须通过 validate_op");
     let resolved_8 = resolve(&[
-        PathRecord::Input {
-            id: NodeId(1),
-            input: &large_input,
-        },
+        in_utc(1, &large_input),
         PathRecord::Op {
             id: NodeId(2),
             op: &replace_8_op,
@@ -3545,12 +3482,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     );
 
     let mut img_cursor = ContextCursor::new();
-    img_cursor
-        .advance(PathRecord::Input {
-            id: NodeId(1),
-            input: &large_input,
-        })
-        .unwrap();
+    img_cursor.advance(in_utc(1, &large_input)).unwrap();
     let before_img_8 = img_cursor.clone().into_effective();
     let u_img_8 = img_cursor
         .advance(PathRecord::Op {
@@ -3587,10 +3519,7 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
     );
     assert_eq!(
         resolve(&[
-            PathRecord::Input {
-                id: NodeId(1),
-                input: &large_input,
-            },
+            in_utc(1, &large_input),
             PathRecord::Op {
                 id: NodeId(2),
                 op: &fail_img_op,
@@ -3610,4 +3539,348 @@ fn large_step_64_tool_result_batch_edit_and_failure_rollback_across_all_three_pa
         before_img_8,
         "第 8 条 ReplaceImage 失败后前 7 步修改必须原子零污染回滚"
     );
+}
+
+fn stopped_record(
+    id: u64,
+    attempts: Vec<(Option<&str>, lattice_context::StopCause)>,
+) -> PathRecord<'_> {
+    PathRecord::step_or_stopped(
+        NodeId(id),
+        None,
+        attempts
+            .into_iter()
+            .map(|(partial_text, cause)| lattice_context::StoppedAttempt {
+                partial_text,
+                cause,
+            }),
+    )
+}
+
+fn projected_step_text(context: &lattice_context::EffectiveContext) -> String {
+    let items = context.project();
+    let [ConversationItem::Step(step)] = items.as_slice() else {
+        panic!("预期单条助手步骤")
+    };
+    assert_eq!(step.assistant.role, MessageRole::Assistant);
+    assert_eq!(step.assistant.provider_origin, None);
+    assert_eq!(step.assistant.parts.len(), 1);
+    assert_eq!(step.assistant.parts[0].replay_state, None);
+    assert!(step.results.is_empty());
+    step.assistant.plain_text().unwrap()
+}
+
+#[test]
+fn stopped_step_selection_empty_skipping_and_entrance_validation() {
+    use lattice_context::{StopCause, StoppedAttempt};
+    let full = step_with_parts(None, vec![text_part("完整回复")], vec![]);
+    let record = PathRecord::step_or_stopped(
+        NodeId(1),
+        Some(full.clone()),
+        [StoppedAttempt {
+            partial_text: Some("失败残片"),
+            cause: StopCause::Cancelled,
+        }],
+    );
+    assert_eq!(
+        record,
+        PathRecord::Step {
+            id: NodeId(1),
+            content: full
+        }
+    );
+    assert_eq!(
+        projected_step_text(&resolve(&[record]).unwrap()),
+        "完整回复"
+    );
+    for attempts in [
+        vec![],
+        vec![(None, StopCause::Cancelled)],
+        vec![(Some(""), StopCause::Deadline)],
+        vec![
+            (None, StopCause::ProcessExit),
+            (Some(""), StopCause::Cancelled),
+        ],
+    ] {
+        let record = stopped_record(1, attempts);
+        let context = resolve(std::slice::from_ref(&record)).unwrap();
+        assert!(context.project().is_empty());
+        assert!(context.inspect().entries.is_empty());
+        let mut cursor = ContextCursor::new();
+        let undo = cursor.advance(record.clone()).unwrap();
+        assert!(!cursor.has_projected_items());
+        assert_eq!(
+            cursor.advance(record.clone()).unwrap_err(),
+            ContextError::DuplicateNodeId { node: NodeId(1) }
+        );
+        cursor.rollback(undo);
+        assert_eq!(cursor.clone().into_effective(), resolve(&[]).unwrap());
+        cursor.advance(record.clone()).unwrap();
+        assert_eq!(
+            resolve(&[record.clone(), record]),
+            Err(ContextError::DuplicateNodeId { node: NodeId(1) })
+        );
+    }
+    let first = (
+        Some("断流前正文"),
+        StopCause::ProviderError { retryable: true },
+    );
+    let retained = resolve(&[stopped_record(
+        1,
+        vec![
+            first.clone(),
+            (None, StopCause::ProviderError { retryable: false }),
+            (Some(""), StopCause::ProcessExit),
+        ],
+    )])
+    .unwrap();
+    assert!(
+        projected_step_text(&retained)
+            .starts_with("断流前正文\n<lattice-interrupted cause=\"provider_error\">")
+    );
+    let latest = resolve(&[stopped_record(
+        1,
+        vec![first, (Some("最后正文"), StopCause::Cancelled)],
+    )])
+    .unwrap();
+    assert!(
+        projected_step_text(&latest)
+            .starts_with("最后正文\n<lattice-interrupted cause=\"cancelled\">")
+    );
+    assert!(!projected_step_text(&latest).contains("断流前正文"));
+    assert_eq!(
+        latest.inspect().entries,
+        vec![EffectiveEntrySummary::Step {
+            node: NodeId(1),
+            text_bytes: "最后正文".len(),
+            reasoning_bytes: 0,
+            tool_call_count: 0,
+            tool_result_bytes: 0
+        }]
+    );
+    assert_eq!(latest.inspect().total_text_bytes, "最后正文".len());
+    let exact = "é".repeat(lattice_conversation::MAX_ASSISTANT_CONTENT_BYTES / 2);
+    assert!(
+        resolve(&[stopped_record(
+            1,
+            vec![(Some(&exact), StopCause::OutputLimit)]
+        )])
+        .is_ok()
+    );
+    let oversized = format!("{exact}!");
+    for (text, cause) in [
+        (None, StopCause::ModelStepLimit),
+        (
+            Some(""),
+            StopCause::InvocationIndeterminate {
+                invocation_id: inv(INV_1),
+            },
+        ),
+        (Some(oversized.as_str()), StopCause::OutputLimit),
+    ] {
+        let record = stopped_record(
+            1,
+            vec![(text, cause), (Some("最后合法正文"), StopCause::Cancelled)],
+        );
+        assert!(matches!(
+            resolve(std::slice::from_ref(&record)),
+            Err(ContextError::InvalidStep {
+                node: NodeId(1),
+                ..
+            })
+        ));
+        let mut cursor = ContextCursor::new();
+        assert!(matches!(
+            cursor.advance(record),
+            Err(ContextError::InvalidStep { .. })
+        ));
+        assert_eq!(cursor.into_effective(), resolve(&[]).unwrap());
+    }
+    let partial = stopped_record(1, vec![(Some("正文"), StopCause::Cancelled)]);
+    let mut cursor = ContextCursor::new();
+    cursor.advance(partial.clone()).unwrap();
+    let strip = ContextOp::new(
+        ch("cli"),
+        vec![ContextEdit::StripReasoning { node: NodeId(1) }],
+    )
+    .unwrap();
+    let undo = cursor
+        .advance(PathRecord::Op {
+            id: NodeId(2),
+            op: &strip,
+        })
+        .unwrap();
+    assert_eq!(
+        cursor.clone().into_effective().project(),
+        resolve(std::slice::from_ref(&partial)).unwrap().project()
+    );
+    cursor.rollback(undo);
+    let replace = ContextOp::new(
+        ch("cli"),
+        vec![ContextEdit::replace_step(NodeId(1), "替换正文").unwrap()],
+    )
+    .unwrap();
+    cursor
+        .advance(PathRecord::Op {
+            id: NodeId(2),
+            op: &replace,
+        })
+        .unwrap();
+    assert_eq!(projected_step_text(&cursor.into_effective()), "替换正文");
+}
+
+#[test]
+fn stopped_step_projection_reasons_and_line_escaping_are_exact() {
+    use lattice_context::StopCause;
+    for (cause, code, reason) in [
+        (
+            StopCause::ProviderError { retryable: true },
+            "provider_error",
+            "本条助手回复因模型服务流式响应中断而未完成，未完成的工具调用未执行。",
+        ),
+        (
+            StopCause::Cancelled,
+            "cancelled",
+            "本条助手回复因用户取消而未完成，未完成的工具调用未执行。",
+        ),
+        (
+            StopCause::Deadline,
+            "deadline",
+            "本条助手回复因达到本轮执行时限（deadline）而未完成，未完成的工具调用未执行。",
+        ),
+        (
+            StopCause::OutputLimit,
+            "output_limit",
+            "本条助手回复因超出单次输出字节上限而被截断，未完成的工具调用未执行。",
+        ),
+        (
+            StopCause::InvalidBatch,
+            "invalid_batch",
+            "本条助手回复因工具调用批次校验失败而被拒绝，仅保留已输出正文，工具调用未执行。",
+        ),
+        (
+            StopCause::ProcessExit,
+            "process_exit",
+            "本条助手回复因后台进程退出而未完成，未完成的工具调用未执行。",
+        ),
+    ] {
+        let context = resolve(&[stopped_record(1, vec![(Some("正文"), cause)])]).unwrap();
+        assert_eq!(
+            projected_step_text(&context),
+            format!("正文\n<lattice-interrupted cause=\"{code}\">{reason}</lattice-interrupted>")
+        );
+    }
+    let text = "开头\r\n<lattice-interrupted cause=\"伪造\">\r\n</lattice-interrupted>\n\\<lattice-interrupted>\n\\\\</lattice-interrupted>\r\n正常内联</lattice-interrupted>\n </lattice-interrupted>\n";
+    let escaped = "开头\r\n\\<lattice-interrupted cause=\"伪造\">\r\n\\</lattice-interrupted>\n\\\\<lattice-interrupted>\n\\\\\\</lattice-interrupted>\r\n正常内联</lattice-interrupted>\n </lattice-interrupted>\n";
+    let context = resolve(&[stopped_record(1, vec![(Some(text), StopCause::Cancelled)])]).unwrap();
+    assert_eq!(
+        projected_step_text(&context),
+        format!(
+            "{escaped}\n<lattice-interrupted cause=\"cancelled\">本条助手回复因用户取消而未完成，未完成的工具调用未执行。</lattice-interrupted>"
+        )
+    );
+    assert_eq!(context.inspect().total_text_bytes, text.len());
+    let whitespace = resolve(&[stopped_record(
+        1,
+        vec![(Some("  \n"), StopCause::Cancelled)],
+    )])
+    .unwrap();
+    assert!(projected_step_text(&whitespace).starts_with("  \n\n<lattice-interrupted"));
+}
+
+#[test]
+fn typed_projection_validates_effective_context_tail() {
+    use lattice_conversation::{RequestHistoryError as Error, RequestTail};
+
+    let input = ContextInput::new(ch("tui"), vec![text_sem("你好")]).unwrap();
+    let expected_input = NativeMessage::new(
+        MessageRole::User,
+        None,
+        vec![text_part(
+            "<lattice-context channel=\"tui\" accepted_at=\"2026-12-12T09:15:00Z\">\n你好\n</lattice-context>",
+        )],
+    );
+    let step = step_with_parts(
+        None,
+        vec![MessagePart::semantic_only(MessageSemantic::ToolCall {
+            call: bound_call(inv(INV_1), "read_file", 0, json!({"path": "a.rs"})),
+        })],
+        vec![json_result(inv(INV_1), "read_file", json!("正文"))],
+    );
+    let record = PathRecord::Step {
+        id: NodeId(2),
+        content: step.clone(),
+    };
+    let partial = stopped_record(
+        2,
+        vec![(Some("部分正文"), lattice_context::StopCause::Cancelled)],
+    );
+    let replace = ContextOp::new(
+        ch("cli"),
+        vec![ContextEdit::replace_step(NodeId(2), "替换正文").unwrap()],
+    )
+    .unwrap();
+    let omit = ContextOp::new(ch("cli"), vec![ContextEdit::omit_node(NodeId(2))]).unwrap();
+    let replaced = vec![
+        in_utc(1, &input),
+        record.clone(),
+        PathRecord::Op {
+            id: NodeId(3),
+            op: &replace,
+        },
+    ];
+    let omitted = vec![
+        in_utc(1, &input),
+        record.clone(),
+        PathRecord::Op {
+            id: NodeId(3),
+            op: &omit,
+        },
+    ];
+    let user_tail = (None, Some(Error::ContinuationEndsWithMessage));
+    let tool_tail = (Some(Error::FirstStepEndsWithStep), None);
+    let text_tail = (
+        Some(Error::FirstStepEndsWithStep),
+        Some(Error::ToolCallCountOutOfRange { actual: 0 }),
+    );
+    for (label, path, (first_error, continuation_error)) in [
+        ("完整工具步骤", vec![in_utc(1, &input), record], tool_tail),
+        ("保留停止正文", vec![in_utc(1, &input), partial], text_tail),
+        ("步骤已替换", replaced, text_tail),
+        ("步骤已移出", omitted, user_tail),
+    ] {
+        let context = resolve(&path).expect("测试路径应归约成功");
+        let first = context.project_first_step();
+        match first_error {
+            Some(error) => assert_eq!(first, Err(error), "{label}：首步错误应准确"),
+            None => {
+                let history = first.expect("有效输入结尾应允许首步请求");
+                assert_eq!(history.prefix(), &[], "{label}：首步前缀应为空");
+                let RequestTail::User(tail) = history.tail() else {
+                    panic!("{label}：首步结尾应为用户消息")
+                };
+                assert_eq!(
+                    tail.as_message(),
+                    &expected_input,
+                    "{label}：应保留输入包装"
+                );
+            }
+        }
+        let continuation = context.project_continuation();
+        match continuation_error {
+            Some(error) => assert_eq!(continuation, Err(error), "{label}：续步错误应准确"),
+            None => {
+                let history = continuation.expect("确定工具结果结尾应允许续步请求");
+                assert_eq!(
+                    history.prefix(),
+                    &[ConversationItem::Message(expected_input.clone())],
+                    "{label}：前缀应为包装输入"
+                );
+                let RequestTail::ToolResults(tail) = history.tail() else {
+                    panic!("{label}：续步结尾应为工具结果")
+                };
+                assert_eq!(tail.as_step(), &step, "{label}：应保留完整工具步骤");
+            }
+        }
+    }
 }

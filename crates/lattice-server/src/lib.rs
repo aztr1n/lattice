@@ -46,6 +46,6 @@ pub use root::LocalWorkspaceRoot;
 pub use session::{ApiError, SessionApi};
 #[cfg(any(test, feature = "test-utils"))]
 pub use turn::{
-    RunTurnRequest, ToolExecutor, ToolOutcome, ToolSpec, TurnAcceptance, TurnCompletion,
+    RunTurnRequest, Subcalls, ToolExecutor, ToolSpec, TurnAcceptance, TurnCompletion,
     TurnExecution, TurnPayload, TurnTools, start_turn,
 };

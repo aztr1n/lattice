@@ -3,7 +3,10 @@
 
 use super::binding::{BindingIdentity, InvocationBinding};
 use super::hex_digest;
-pub use crate::model::{AgentName, ProjectPath, ProjectPathError, RetryPolicy, TurnTimeout};
+pub use crate::model::{
+    AgentName, CallerTimeZone, CallerTimeZoneSource, IanaTimeZone, InputTimeZone, ProjectPath,
+    ProjectPathError, RetryPolicy, TurnTimeout, project_input_time,
+};
 use lattice_conversation::{
     BoundToolCall, InvocationId, ModelAttemptKey, ModelId, ModelMessageAddress, NativeMessage,
     ProviderId, SessionId, TokenUsage, ToolCallAddress, ToolCallValidation, ToolResultOutcome,
@@ -21,7 +24,7 @@ pub use lattice_context::{
     Channel, ChannelError, ContextEdit, ContextError, ContextInput, ContextInspection, ContextOp,
     ContextText, EffectiveContext, EffectiveEntrySummary, EmptyContextOpError,
     InvalidUserMessageError, MAX_CHANNEL_BYTES, NodeStatus, NormalizedUserMessage, OperatedNode,
-    PathNodeKind, PathRecord, TextBoundError, ToolResultText,
+    PathNodeKind, PathRecord, TextBoundError, TimeZoneSource, ToolResultText,
 };
 pub use lattice_conversation::MAX_TOOL_CONTENT_BYTES;
 pub type ConfigDigest = [u8; 32];
@@ -73,6 +76,8 @@ pub enum Node {
     Input {
         parent: NodeId,
         accepted_at: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<InputTimeZone>,
         input: ContextInput,
     },
     ContextOp {
@@ -122,6 +127,67 @@ impl Node {
             _ => None,
         }
     }
+    /// 模型读路径、写事务与全库 DFS 共用同一份步骤投影。
+    pub(super) fn path_record(
+        &self,
+        session: SessionId,
+        id: NodeId,
+    ) -> Result<Option<PathRecord<'_>>> {
+        let record = match self {
+            Self::Root => return Ok(None),
+            Self::Input {
+                accepted_at,
+                timezone,
+                input,
+                ..
+            } => super::read::input_record(id, *accepted_at, timezone.as_ref(), input),
+            Self::ContextOp { op, .. } => PathRecord::Op { id, op },
+            Self::Step {
+                attempts, slots, ..
+            } => {
+                if let Some(mut content) = self.step_content() {
+                    for (result, slot) in content.results.iter_mut().zip(slots) {
+                        result.subcalls.clone_from(&slot.subcalls);
+                    }
+                    return Ok(Some(PathRecord::step_or_stopped(
+                        id,
+                        Some(content),
+                        std::iter::empty(),
+                    )));
+                }
+                let mut stopped = Vec::with_capacity(attempts.len());
+                for attempt in attempts {
+                    let (partial_text, cause) = match &attempt.progress {
+                        AttemptProgress::Sent => (None, StopCause::ProcessExit),
+                        AttemptProgress::Ended {
+                            end:
+                                AttemptEnd::Stopped {
+                                    cause,
+                                    partial_text,
+                                },
+                            ..
+                        } => (partial_text.as_deref(), cause.clone()),
+                        AttemptProgress::Ended {
+                            end: AttemptEnd::Completed { .. },
+                            ..
+                        } => {
+                            return Err(super::corrupt(
+                                "nodes",
+                                &format!("{session}/{}", id.0),
+                                "无完整回复的步骤不能包含已完成尝试",
+                            ));
+                        }
+                    };
+                    stopped.push(lattice_context::StoppedAttempt {
+                        partial_text,
+                        cause,
+                    });
+                }
+                PathRecord::step_or_stopped(id, None, stopped)
+            }
+        };
+        Ok(Some(record))
+    }
     /// Step 节点中所有安排过重试的尝试提示。
     pub fn retry_notices(&self) -> Result<Vec<RetryNotice>> {
         match self {
@@ -139,18 +205,7 @@ pub struct SessionRecord {
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "cause", rename_all = "snake_case", deny_unknown_fields)]
-pub enum StopCause {
-    ProviderError { retryable: bool },
-    Cancelled,
-    Deadline,
-    OutputLimit,
-    InvalidBatch,
-    ProcessExit,
-    InvocationIndeterminate { invocation_id: InvocationId },
-    ModelStepLimit,
-}
+pub use lattice_conversation::StopCause;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoticeLevel {
@@ -220,7 +275,7 @@ pub enum AttemptProgress {
         diagnostic: AttemptDiagnostic,
     },
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "end", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AttemptEnd {
     Completed {
@@ -229,6 +284,8 @@ pub enum AttemptEnd {
     },
     Stopped {
         cause: StopCause,
+        #[serde(deserialize_with = "deserialize_partial_text")]
+        partial_text: Option<String>,
     },
 }
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +306,9 @@ pub enum StepEnd {
 pub struct InvocationSlot {
     pub binding: InvocationBinding,
     pub progress: SlotProgress,
+    /// 明细从同一读事务的 subcalls 表装入，不随 Step 编码。
+    #[serde(skip)]
+    pub subcalls: Vec<lattice_conversation::SubcallRecord>,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "progress", rename_all = "snake_case", deny_unknown_fields)]
@@ -268,14 +328,6 @@ impl InvocationTerminal {
         &self.result
     }
 }
-/// 工具执行器返回给协调层并可写入会话槽位终态的答复。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolReply {
-    Succeeded(serde_json::Value),
-    Failed(ToolError),
-    Cancelled,
-    Indeterminate,
-}
 pub use lattice_conversation::{
     IndeterminateCause, ResultPayload, StepContent, StoredToolResult, SuccessContent, ToolError,
 };
@@ -293,6 +345,7 @@ pub struct FeedInput {
     pub channel: Channel,
     pub input: super::TurnInput,
     pub accepted_at: Timestamp,
+    pub timezone: InputTimeZone,
     pub expected_position: Option<NodeId>,
 }
 
@@ -338,7 +391,7 @@ impl ApplyContextOp {
     }
 }
 
-/// 独立触发一轮模型推理（不追加 `Node::Input`，要求当前路径有效模型上下文非空）。
+/// 独立触发一轮模型推理（不追加 `Node::Input`，要求当前路径有效模型上下文以有效输入结尾）。
 #[derive(Clone)]
 pub struct TriggerTurn {
     pub session_id: SessionId,
@@ -361,6 +414,7 @@ pub struct AcceptTurn {
     pub inputs: Vec<(Channel, super::TurnInput)>,
     pub config: FrozenTurnConfig,
     pub accepted_at: Timestamp,
+    pub timezone: InputTimeZone,
     pub settings_version: super::SettingsVersion,
     pub expected_position: Option<NodeId>,
 }
@@ -369,7 +423,7 @@ pub enum AcceptedTurn {
     Accepted(TurnDetail),
     Existing(TurnDetail),
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AttemptStopped {
     pub key: ModelAttemptKey,
     pub origin: AttemptOrigin,
@@ -377,6 +431,7 @@ pub struct AttemptStopped {
     pub usage_kind: lattice_conversation::UsageCompleteness,
     pub cost: Option<lattice_conversation::CostEstimate>,
     pub cause: StopCause,
+    pub partial_text: Option<String>,
     pub diagnostic: AttemptDiagnostic,
     pub retry_delay_ms: Option<u64>,
 }
@@ -392,6 +447,7 @@ pub struct CompleteReply {
 }
 #[derive(Clone)]
 pub struct RegisteredCalls {
+    pub node: NodeId,
     pub key: StepKey,
     pub reply: NativeMessage<BoundToolCall>,
     pub bindings: Vec<InvocationBinding>,
@@ -586,6 +642,8 @@ pub enum AttemptEndDetail {
     Stopped {
         cause: StopCause,
         diagnostic: Option<String>,
+        #[serde(deserialize_with = "deserialize_partial_text")]
+        partial_text: Option<String>,
     },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -594,6 +652,7 @@ pub struct SlotDetail {
     pub invocation_id: InvocationId,
     pub binding: BindingIdentity,
     pub progress: SlotState,
+    pub subcalls: Vec<lattice_conversation::SubcallRecord>,
     pub outcome: ToolResultOutcome,
     pub reason: Option<SlotReason>,
     pub material: MaterialSummary,
@@ -606,6 +665,8 @@ pub enum ConversationEntry {
     Input {
         node: NodeId,
         accepted_at: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<InputTimeZone>,
         input: ContextInput,
     },
     ContextOp {
@@ -694,6 +755,8 @@ pub enum MaterialSummary {
 }
 
 redacted_debug!(
+    AttemptEnd,
+    AttemptStopped,
     Node,
     ConversationEntry,
     Notice,
@@ -796,4 +859,18 @@ pub enum StoreError {
     },
     #[error("storage kernel: {0}")]
     Kernel(#[from] lattice_store::StoreError),
+}
+
+fn deserialize_partial_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let partial_text = Option::<String>::deserialize(deserializer)?;
+    if partial_text.as_ref().is_some_and(|text| {
+        text.is_empty() || text.len() > lattice_conversation::MAX_ASSISTANT_CONTENT_BYTES
+    }) {
+        return Err(serde::de::Error::custom(
+            "停止尝试的部分正文必须非空且不超过字节上限",
+        ));
+    }
+    Ok(partial_text)
 }

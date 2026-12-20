@@ -9,12 +9,12 @@
 //! CI 可以调高 `CARGO_BUILD_JOBS`。原始记录见
 //! `git show ead22771^:docs/archive/records/FINDINGS.md` 中的 ENV-OOM-01。
 //!
-//! 测试步骤按依赖顺序，对每个 workspace 成员单独运行 `cargo test -p <crate>`，每次都有
+//! 测试步骤按依赖顺序对主工作区成员逐个运行 `cargo test -p <crate>`，另测独立工作区 `lattice-act`，每次都有
 //! 超时上限。某个 crate 失控时（例如网络测试在 DNS 黑洞环境里挂起），只耗尽它自己的时间
 //! 预算并快速失败，整个门禁随之结束。原始记录见
 //! `git show ead22771^:docs/archive/records/FIX.md` 中的 L-26-01。
 //!
-//! 门禁按两轮验证被测二进制：第一轮构建无测试 feature 的生产前端 `lattice` 与后台 `lattice-daemon`
+//! 门禁按两轮验证被测二进制：第一轮构建无测试 feature 的 `lattice`、`lattice-daemon` 与 `lattice-act`
 //! 并跑全部默认测试；第二轮先检查测试 feature 下的 clippy，再用
 //! `--features lattice-server/test-fake-tools,lattice-server/test-crash-barriers`
 //! 重新构建并覆盖同一个 `target/debug/lattice-daemon`（`LATTICE_DAEMON_BIN` 路径不变，前端沿用第一轮产物），
@@ -28,10 +28,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use cargo_metadata::{Metadata, MetadataCommand, PackageId};
+use cargo_metadata::{Metadata, PackageId};
 use clap::Args;
 
-use crate::{crate_boundary, docs_check, harness_boundary, repo_root};
+use crate::{crate_boundary, docs_check, harness_boundary, repo_root, workspace_metadata};
 
 #[derive(Args, Debug)]
 pub struct CiArgs {}
@@ -42,26 +42,10 @@ const DEFAULT_BUILD_JOBS: &str = "4";
 /// 每个 crate 的测试超时秒数，可用 `LATTICE_TEST_TIMEOUT_SECS` 覆盖。
 const DEFAULT_TEST_TIMEOUT_SECS: u64 = 300;
 
-fn resolve_target_dir(root: &Path) -> std::path::PathBuf {
-    match env::var_os("CARGO_TARGET_DIR") {
-        Some(dir) => {
-            let path = std::path::PathBuf::from(dir);
-            if path.is_absolute() {
-                path
-            } else {
-                root.join(path)
-            }
-        }
-        None => root.join("target"),
-    }
-}
+const ACT_MANIFEST: &str = "crates/lattice-act/Cargo.toml";
 
 pub fn run(_args: CiArgs) -> anyhow::Result<()> {
     let root = repo_root::repo_root()?;
-    let target_dir = resolve_target_dir(&root);
-    let lattice_bin = target_dir.join("debug/lattice");
-    let lattice_daemon_bin = target_dir.join("debug/lattice-daemon");
-    let harness_failures = target_dir.join("harness-failures");
     let build_jobs = env::var("CARGO_BUILD_JOBS").unwrap_or_else(|_| DEFAULT_BUILD_JOBS.to_owned());
 
     step("工具链预检", check_toolchain)?;
@@ -70,6 +54,14 @@ pub fn run(_args: CiArgs) -> anyhow::Result<()> {
 
     step("格式检查", || {
         run_cargo(&root, &["fmt", "--all", "--check"], &build_jobs)
+    })?;
+
+    step("lattice-act 格式检查", || {
+        run_cargo(
+            &root,
+            &["fmt", "--manifest-path", ACT_MANIFEST, "--all", "--check"],
+            &build_jobs,
+        )
     })?;
 
     step("clippy 检查", || {
@@ -82,6 +74,47 @@ pub fn run(_args: CiArgs) -> anyhow::Result<()> {
                 "--",
                 "-D",
                 "warnings",
+            ],
+            &build_jobs,
+        )
+    })?;
+
+    let metadata = workspace_metadata::load_full(&root)?;
+    let target_dir = metadata.target_directory.as_std_path();
+    let lattice_bin = target_dir.join("debug/lattice");
+    let lattice_daemon_bin = target_dir.join("debug/lattice-daemon");
+    let harness_failures = target_dir.join("harness-failures");
+    let act_target = metadata.target_directory.as_str();
+
+    step("lattice-act clippy 检查", || {
+        run_cargo(
+            &root,
+            &[
+                "clippy",
+                "--manifest-path",
+                ACT_MANIFEST,
+                "--target-dir",
+                act_target,
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            &build_jobs,
+        )
+    })?;
+
+    step("构建 lattice-act（debug）", || {
+        run_cargo(
+            &root,
+            &[
+                "build",
+                "--manifest-path",
+                ACT_MANIFEST,
+                "--bin",
+                "lattice-act",
+                "--target-dir",
+                act_target,
             ],
             &build_jobs,
         )
@@ -108,11 +141,23 @@ pub fn run(_args: CiArgs) -> anyhow::Result<()> {
 
     step("测试", || {
         run_tests(
-            &root,
+            &metadata,
             &lattice_bin,
             &lattice_daemon_bin,
             &harness_failures,
             &build_jobs,
+        )
+    })?;
+
+    step("测试 lattice-act", || {
+        run_cargo_test(
+            &root,
+            &["--manifest-path", ACT_MANIFEST, "--target-dir", act_target],
+            &build_jobs,
+            &lattice_bin,
+            &lattice_daemon_bin,
+            &harness_failures,
+            test_timeout_secs(),
         )
     })?;
 
@@ -241,17 +286,13 @@ fn test_timeout_secs() -> u64 {
 }
 
 fn run_tests(
-    root: &Path,
+    metadata: &Metadata,
     lattice_bin: &Path,
     lattice_daemon_bin: &Path,
     harness_failures: &Path,
     build_jobs: &str,
 ) -> anyhow::Result<()> {
-    let metadata = MetadataCommand::new()
-        .current_dir(root)
-        .exec()
-        .map_err(|e| anyhow::anyhow!("无法读取 workspace 元数据：{e}"))?;
-    let crates = ordered_test_crates(&metadata)?;
+    let crates = ordered_test_crates(metadata)?;
     let timeout_secs = test_timeout_secs();
 
     println!();
@@ -263,9 +304,8 @@ fn run_tests(
     let mut failures: Vec<String> = Vec::new();
     for name in &crates {
         match run_cargo_test(
-            root,
-            name,
-            None,
+            metadata.workspace_root.as_std_path(),
+            &["-p", name],
             build_jobs,
             lattice_bin,
             lattice_daemon_bin,
@@ -314,8 +354,7 @@ fn run_feature_tests(
         let label = format!("{name}（{features}）");
         match run_cargo_test(
             root,
-            name,
-            Some(features),
+            &["-p", name, "--features", features],
             build_jobs,
             lattice_bin,
             lattice_daemon_bin,
@@ -340,30 +379,21 @@ fn run_feature_tests(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_cargo_test(
     root: &Path,
-    crate_name: &str,
-    features: Option<&str>,
+    args: &[&str],
     build_jobs: &str,
     lattice_bin: &Path,
     lattice_daemon_bin: &Path,
     harness_failures: &Path,
     timeout_secs: u64,
 ) -> anyhow::Result<()> {
-    let cmd_desc = match features {
-        Some(f) => format!("cargo test -p {crate_name} --features {f}"),
-        None => format!("cargo test -p {crate_name}"),
-    };
+    let cmd_desc = format!("cargo test {}", args.join(" "));
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
         .env("CARGO_BUILD_JOBS", build_jobs)
         .arg("test")
-        .arg("-p")
-        .arg(crate_name);
-    if let Some(features) = features {
-        cmd.arg("--features").arg(features);
-    }
+        .args(args);
     cmd.stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         // 让 cargo 自成进程组，超时时整棵进程树（cargo、rustc 与测试二进制）一起终止，不留下孤儿进程。

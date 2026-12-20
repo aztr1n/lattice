@@ -4,7 +4,7 @@
 use super::{
     coordinator::{CoordinatorStoreIo, RandomIdSource, TurnCoordinator},
     observer::ObserverSink,
-    tools::{TurnTools, default_tool_executor},
+    tools::TurnTools,
     types::*,
 };
 use crate::{
@@ -194,14 +194,13 @@ async fn execute_owned(
         session,
         turn_id,
         workspace,
-        mut request,
+        request,
         prepared_model,
         prepared_settings,
         io,
         shutdown,
         observer,
     } = input;
-    let tools = request.tools.take().unwrap_or_else(default_tool_executor);
     let project = workspace.project_path();
     if session
         .read(move |read| read.turn_node(turn_id))
@@ -291,12 +290,23 @@ async fn execute_owned(
     if shutdown.load(Ordering::Acquire) {
         return Err(StoreError::WriteDisabled.into());
     }
-    let turn_tools: Arc<dyn TurnTools> = Arc::from(tools.open_turn(session_id, &workspace).await?);
+    let turn_tools: Arc<dyn TurnTools> = Arc::from(
+        request
+            .tools
+            .open_turn(session_id, &settings.node_names)
+            .await?,
+    );
     let config = super::live::freeze_config(&settings, &target, turn_tools.specs())?;
     let timeout = config.limits.timeout_secs;
-    let needs_nonempty_check = matches!(&request.payload, TurnPayload::Trigger { .. });
-    if precheck.is_some() || needs_nonempty_check {
+    let accepted_at = chrono::Utc::now();
+    let resolved_timezone = match &request.payload {
+        TurnPayload::Submit { timezone, .. } => InputTimeZone::resolve(timezone.clone()),
+        TurnPayload::Trigger { .. } => InputTimeZone::utc_fallback(),
+    };
+    let needs_trigger_precheck = matches!(&request.payload, TurnPayload::Trigger { .. });
+    if precheck.is_some() || needs_trigger_precheck {
         let precheck_config = config.clone();
+        let precheck_tz = resolved_timezone.clone();
         let pending_inputs: Vec<lattice_context::ContextInput> = match &request.payload {
             TurnPayload::Submit { inputs, .. } => inputs
                 .iter()
@@ -311,6 +321,8 @@ async fn execute_owned(
                     read,
                     session_id,
                     &precheck_config,
+                    accepted_at,
+                    &precheck_tz,
                     &pending_inputs,
                 )
             })
@@ -345,6 +357,7 @@ async fn execute_owned(
         TurnPayload::Submit {
             trigger_channel,
             inputs,
+            ..
         } => {
             coordinator
                 .io
@@ -355,7 +368,8 @@ async fn execute_owned(
                     trigger_channel,
                     inputs,
                     config,
-                    accepted_at: chrono::Utc::now(),
+                    accepted_at,
+                    timezone: resolved_timezone,
                     settings_version,
                     expected_position: request.expected_position,
                 })
@@ -370,7 +384,7 @@ async fn execute_owned(
                     project_path: project,
                     trigger_channel,
                     config,
-                    accepted_at: chrono::Utc::now(),
+                    accepted_at,
                     settings_version,
                     expected_position: request.expected_position,
                 })
@@ -504,9 +518,42 @@ mod tests {
     use lattice_conversation::{Effort::Off, ModelRef};
     use lattice_session::{AgentName, RetryPolicy, TurnTimeout};
 
+    #[tokio::test]
+    async fn open_turn_receives_session_node_names() {
+        use crate::turn::test_support::{happy_events, setup_with_events};
+
+        #[derive(Default)]
+        struct RecordingTools(std::sync::OnceLock<Vec<String>>);
+
+        #[async_trait::async_trait]
+        impl crate::ToolExecutor for RecordingTools {
+            async fn open_turn(
+                &self,
+                session_id: SessionId,
+                node_names: &[String],
+            ) -> Result<Box<dyn TurnTools>> {
+                self.0.set(node_names.to_vec()).unwrap();
+                crate::turn::test_support::StaticTestTools::from_names(&[])
+                    .open_turn(session_id, node_names)
+                    .await
+            }
+        }
+
+        let fixture = setup_with_events(happy_events(), &[]);
+        fixture.update_settings(|settings| {
+            settings.node_names = vec!["lancet".into(), "notes".into()];
+        });
+        let tools = Arc::new(RecordingTools::default());
+        let mut request = fixture.request.clone();
+        request.tools = tools.clone();
+        fixture.run(request).await;
+        assert_eq!(tools.0.get().unwrap().as_slice(), ["lancet", "notes"]);
+    }
+
     #[test]
     fn admission_requires_model_and_attributes_unsupported_effort_to_session_settings() {
         let modeless = SessionSettings {
+            node_names: vec![],
             profile: EffectiveProfile {
                 agent_name: AgentName::parse("test").unwrap(),
                 description: None,
