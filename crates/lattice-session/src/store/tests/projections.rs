@@ -567,3 +567,256 @@ fn log_skips_entire_reply_for_non_finish_steps() {
         assert_eq!(db.begin_read().unwrap().log(sid(1)).unwrap(), expected);
     }
 }
+
+#[test]
+fn list_projection_handles_pagination_unclosed_turns_and_tip_only_reads() {
+    let (_d, _l, db) = store();
+
+    // sid(1): root-only draft session
+    let lock1 = db.try_lock_session(sid(1)).unwrap();
+    db.create_session(
+        &lock1,
+        project(1),
+        SessionSettings::for_test(&config()),
+        now(),
+    )
+    .unwrap();
+    drop(lock1);
+
+    // sid(2): two closed turns => 5 nodes (root + 2*(input+step)), unclosed_turn = None
+    let lock2 = db.try_lock_session(sid(2)).unwrap();
+    accept_prepared(&db, &lock2, accept(sid(2), tid(1))).unwrap();
+    db.start_request(&lock2, key(tid(1), 0, 0), origin(), now())
+        .unwrap();
+    db.close_step(
+        &lock2,
+        CloseStep::Finish(Box::new(reply(key(tid(1), 0, 0), 0))),
+        now(),
+    )
+    .unwrap();
+    accept_prepared(&db, &lock2, accept(sid(2), tid(2))).unwrap();
+    db.start_request(&lock2, key(tid(2), 0, 0), origin(), now())
+        .unwrap();
+    db.close_step(
+        &lock2,
+        CloseStep::Finish(Box::new(reply(key(tid(2), 0, 0), 0))),
+        now(),
+    )
+    .unwrap();
+    drop(lock2);
+
+    // sid(3): unclosed executing turn => 3 nodes, unclosed_turn = Some(tid(3))
+    let (lock3, _calls) = running(&db, sid(3), tid(3), 1, 1);
+    drop(lock3);
+
+    // sid(4): closed turn then rewound to NodeId(0) => 3 nodes, current = 0, unclosed_turn = None
+    let lock4 = db.try_lock_session(sid(4)).unwrap();
+    accept_prepared(&db, &lock4, accept(sid(4), tid(4))).unwrap();
+    db.start_request(&lock4, key(tid(4), 0, 0), origin(), now())
+        .unwrap();
+    db.close_step(
+        &lock4,
+        CloseStep::Finish(Box::new(reply(key(tid(4), 0, 0), 0))),
+        now(),
+    )
+    .unwrap();
+    db.rewind(&lock4, NodeId(0), &project(1), now()).unwrap();
+    drop(lock4);
+
+    // Corrupt an intermediate node in sid(2) to verify list() only reads the tip node.
+    db.edit_test_node(
+        NodeRef {
+            session_id: sid(2),
+            node: NodeId(1),
+        },
+        |wire| wire["input"] = json!(false),
+    )
+    .unwrap();
+
+    let read = db.begin_read().unwrap();
+    let page1 = read.list(None, 2).unwrap();
+    assert_eq!(page1.items.len(), 2);
+    assert_eq!(page1.next, Some(sid(2)));
+    assert_eq!(page1.items[0].session_id, sid(1));
+    assert_eq!(page1.items[0].node_count, 1);
+    assert_eq!(page1.items[0].current, NodeId(0));
+    assert_eq!(page1.items[0].unclosed_turn, None);
+    assert_eq!(page1.items[1].session_id, sid(2));
+    assert_eq!(page1.items[1].node_count, 5);
+    assert_eq!(page1.items[1].current, NodeId(4));
+    assert_eq!(page1.items[1].unclosed_turn, None);
+
+    let page2 = read.list(page1.next, 2).unwrap();
+    assert_eq!(page2.items.len(), 2);
+    assert_eq!(page2.next, None);
+    assert_eq!(page2.items[0].session_id, sid(3));
+    assert_eq!(page2.items[0].node_count, 3);
+    assert_eq!(page2.items[0].current, NodeId(2));
+    assert_eq!(page2.items[0].unclosed_turn, Some(tid(3)));
+    assert_eq!(page2.items[1].session_id, sid(4));
+    assert_eq!(page2.items[1].node_count, 3);
+    assert_eq!(page2.items[1].current, NodeId(0));
+    assert_eq!(page2.items[1].unclosed_turn, None);
+    drop(read);
+
+    // Corrupting the tip node's kind must be detected by list().
+    db.edit_test_node(
+        NodeRef {
+            session_id: sid(3),
+            node: NodeId(2),
+        },
+        |wire| wire["kind"] = json!("bogus"),
+    )
+    .unwrap();
+    assert!(matches!(
+        db.begin_read().unwrap().list(Some(sid(2)), 2),
+        Err(StoreError::Corruption { table, .. }) if table == "nodes"
+    ));
+}
+
+#[test]
+fn usage_single_pass_matches_linear_and_branched_sessions() {
+    let (_d, _l, db) = store();
+    let lock = db.try_lock_session(sid(1)).unwrap();
+
+    // Turn 1: nodes 1 (Input), 2 (Step 0)
+    accept_prepared(&db, &lock, accept(sid(1), tid(1))).unwrap();
+    db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
+        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::Finish(Box::new(reply(key(tid(1), 0, 0), 0))),
+        now(),
+    )
+    .unwrap();
+
+    // Turn 2 on branch A: nodes 3 (Input), 4 (Step 0)
+    accept_prepared(&db, &lock, accept(sid(1), tid(2))).unwrap();
+    db.start_request(&lock, key(tid(2), 0, 0), origin(), now())
+        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::Finish(Box::new(reply(key(tid(2), 0, 0), 0))),
+        now(),
+    )
+    .unwrap();
+
+    let linear = db.begin_read().unwrap().usage(sid(1)).unwrap();
+    assert_eq!(linear.position, NodeId(4));
+    assert_eq!(linear.turns.len(), 2);
+    assert_eq!(linear.turns[0].turn_id, tid(1));
+    assert_eq!(linear.turns[1].turn_id, tid(2));
+    assert_eq!(linear.path_total.attempts, 2);
+    assert_eq!(linear.path_total.input.known, Some(4));
+    assert_eq!(linear.path_total.output.known, Some(6));
+    assert_eq!(linear.session_total, linear.path_total);
+
+    // Rewind to NodeId(2) and fork Turn 3 on branch B: nodes 5 (Input), 6 (Step 0)
+    db.rewind(&lock, NodeId(2), &project(1), now()).unwrap();
+    accept_prepared(&db, &lock, accept(sid(1), tid(3))).unwrap();
+    db.start_request(&lock, key(tid(3), 0, 0), origin(), now())
+        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::Finish(Box::new(reply(key(tid(3), 0, 0), 0))),
+        now(),
+    )
+    .unwrap();
+
+    let branched = db.begin_read().unwrap().usage(sid(1)).unwrap();
+    assert_eq!(branched.position, NodeId(6));
+    assert_eq!(branched.turns.len(), 2);
+    assert_eq!(branched.turns[0].turn_id, tid(1));
+    assert_eq!(branched.turns[0].start_node, NodeId(2));
+    assert_eq!(branched.turns[1].turn_id, tid(3));
+    assert_eq!(branched.turns[1].start_node, NodeId(6));
+    assert_eq!(branched.path_total.attempts, 2);
+    assert_eq!(branched.path_total.input.known, Some(4));
+    assert_eq!(branched.path_total.output.known, Some(6));
+    assert_eq!(branched.session_total.attempts, 3);
+    assert_eq!(branched.session_total.input.known, Some(6));
+    assert_eq!(branched.session_total.output.known, Some(9));
+
+    // Rewind to root: path_total is empty, session_total still counts all 3 attempts.
+    db.rewind(&lock, NodeId(0), &project(1), now()).unwrap();
+    let at_root = db.begin_read().unwrap().usage(sid(1)).unwrap();
+    assert_eq!(at_root.position, NodeId(0));
+    assert!(at_root.turns.is_empty());
+    assert_eq!(at_root.path_total.attempts, 0);
+    assert_eq!(at_root.session_total.attempts, 3);
+}
+
+#[test]
+fn log_single_pass_covers_executing_finished_and_stopped_turns() {
+    let (_d, _l, db) = store();
+    let lock = db.try_lock_session(sid(1)).unwrap();
+
+    // Turn 1: multi-step (Step 0 Continue -> Step 1 Finish)
+    accept_prepared(&db, &lock, accept(sid(1), tid(1))).unwrap();
+    db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
+        .unwrap();
+    let calls1 = db
+        .register_calls(&lock, reply(key(tid(1), 0, 0), 1), &[iid(1)], now())
+        .unwrap();
+    finish(&db, &lock, &calls1.bindings[0], ok_reply());
+    db.close_step(
+        &lock,
+        CloseStep::Continue {
+            key: step(tid(1), 0),
+        },
+        now(),
+    )
+    .unwrap();
+    db.start_request(&lock, key(tid(1), 1, 0), origin(), now())
+        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::Finish(Box::new(reply(key(tid(1), 1, 0), 0))),
+        now(),
+    )
+    .unwrap();
+
+    // Turn 2: stopped during execution
+    accept_prepared(&db, &lock, accept(sid(1), tid(2))).unwrap();
+    db.start_request(&lock, key(tid(2), 0, 0), origin(), now())
+        .unwrap();
+    db.register_calls(&lock, reply(key(tid(2), 0, 0), 1), &[iid(2)], now())
+        .unwrap();
+    db.close_step(
+        &lock,
+        CloseStep::StopExecuting {
+            key: step(tid(2), 0),
+            stop: DispatchStop::Cancelled,
+        },
+        now(),
+    )
+    .unwrap();
+
+    // Turn 3: still executing with a pending slot
+    accept_prepared(&db, &lock, accept(sid(1), tid(3))).unwrap();
+    db.start_request(&lock, key(tid(3), 0, 0), origin(), now())
+        .unwrap();
+    db.register_calls(&lock, reply(key(tid(3), 0, 0), 1), &[iid(3)], now())
+        .unwrap();
+
+    let read = db.begin_read().unwrap();
+    let log = read.log(sid(1)).unwrap();
+    assert_eq!(log.unclosed_turn, Some(tid(3)));
+    let summaries: Vec<(TurnId, TurnSummary)> = log
+        .nodes
+        .iter()
+        .filter_map(|row| {
+            row.turn_start
+                .as_ref()
+                .map(|t| (t.turn_id, t.summary.clone()))
+        })
+        .collect();
+    assert_eq!(summaries.len(), 3);
+    for (turn_id, log_summary) in summaries {
+        let detail = read.turn_detail(sid(1), turn_id).unwrap();
+        assert_eq!(
+            log_summary, detail.summary,
+            "log summary must match turn_detail for {turn_id}"
+        );
+    }
+}

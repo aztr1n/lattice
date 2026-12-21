@@ -27,19 +27,6 @@ impl Records {
             .map_or(Ok(NodeId(0)), |n| next_sequence(n.0, "node").map(NodeId))
     }
 
-    pub(super) fn unclosed_turn(&self, s: SessionId) -> Option<TurnId> {
-        let tip = self.max_node(s)?;
-        if tip == NodeId(0) {
-            return None;
-        }
-        match self.nodes.get(&(s, tip))? {
-            Node::Step {
-                turn_id, progress, ..
-            } if !progress.is_closed() => Some(*turn_id),
-            _ => None,
-        }
-    }
-
     pub(super) fn turn_steps(&self, s: SessionId, t: TurnId) -> Result<Vec<(NodeId, &Node)>> {
         let start_ref = self
             .turn_index

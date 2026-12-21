@@ -361,6 +361,24 @@ macro_rules! load_records {
         Ok(r)
     }};
 }
+pub(super) fn verify_schema(tx: &redb::ReadTransaction) -> Result<()> {
+    let meta = tx.open_table(META).map_err(table_error)?;
+    let version = read_meta_version(&meta)?;
+    check_version("meta", "store_kind", version.kind_header)?;
+    check_version("meta", "store_format_version", version.version_header)?;
+    check_version("meta", "store_format_version", version.format_version)?;
+    tx.open_table(SESSIONS).map_err(table_error)?;
+    tx.open_table(SESSION_SETTINGS).map_err(table_error)?;
+    tx.open_table(NODES).map_err(table_error)?;
+    tx.open_table(CONFIGS).map_err(table_error)?;
+    tx.open_table(TURN_INDEX).map_err(table_error)?;
+    tx.open_table(INDEX).map_err(table_error)?;
+    tx.open_table(BLOB_META).map_err(table_error)?;
+    tx.open_table(SUBCALLS).map_err(table_error)?;
+    tx.open_table(BLOBS).map_err(table_error)?;
+    Ok(())
+}
+
 pub(super) fn load_read(tx: &redb::ReadTransaction) -> Result<Records> {
     load_records!(tx)
 }

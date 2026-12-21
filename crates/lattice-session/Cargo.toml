@@ -23,6 +23,10 @@ uuid = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 
+[[bench]]
+name = "store_read_bench"
+harness = false
+
 [features]
 default = []
 # 下游隔离测试使用的存储故障接缝与消息构造。
