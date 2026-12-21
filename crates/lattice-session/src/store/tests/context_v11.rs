@@ -1410,3 +1410,141 @@ fn expected_position_guards_all_four_writes_and_inspect_context_reads_any_positi
     assert_eq!(old_insp.entries.len(), 1);
     assert!(old_insp.operated_nodes.is_empty());
 }
+
+#[test]
+fn feed_input_and_accept_turn_do_not_decode_historical_ancestors() {
+    let (_dir, layout, db) = store();
+    let lock = db.try_lock_session(sid(1)).unwrap();
+    let version = create_draft(&db, &lock);
+
+    // 构造 3 轮已关闭历史，使较早祖先节点（NodeId(1)、NodeId(2)）落在后续写入的 local::write 局部范围之外。
+    for turn in 1..=3 {
+        let mut req = accept(sid(1), tid(turn));
+        req.settings_version = version;
+        db.accept_turn(&lock, req).unwrap();
+        db.start_request(&lock, key(tid(turn), 0, 0), origin(), now())
+            .unwrap();
+        db.close_step(
+            &lock,
+            CloseStep::Finish(Box::new(reply(key(tid(turn), 0, 0), 0))),
+            now(),
+        )
+        .unwrap();
+    }
+
+    // 带外破坏较早祖先节点 NodeId(1) 的原始编码字节；若写入路径遍历全历史并解码祖先节点，将在此处返回 Corruption。
+    {
+        let mut bad_bytes = VERSION.to_be_bytes().to_vec();
+        bad_bytes.extend_from_slice(b"{corrupt-ancestor");
+        let tx = db.db.begin_write().unwrap();
+        {
+            let mut table = tx.open_table(NODES).unwrap();
+            table
+                .insert(node_key(sid(1), NodeId(1)).as_slice(), bad_bytes.as_slice())
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    // 1. feed_input 不应解码历史祖先节点，仅走 O(1) 局部检查并推进 current。
+    let fed = db
+        .feed_input(
+            &lock,
+            FeedInput {
+                session_id: sid(1),
+                project_path: project(1),
+                channel: channel("cli"),
+                input: TurnInput::text("深层历史中的新输入".into()).unwrap(),
+                accepted_at: now(),
+                timezone: tz_fallback(),
+                expected_position: Some(NodeId(6)),
+            },
+        )
+        .expect("feed_input 不应解码历史祖先节点");
+    assert_eq!(fed, NodeId(7));
+
+    // 2. accept_turn 同样不应解码历史祖先节点，能够正常开启新轮次。
+    let mut req = accept(sid(1), tid(4));
+    req.settings_version = version;
+    req.expected_position = Some(NodeId(7));
+    let AcceptedTurn::Accepted(detail) = db
+        .accept_turn(&lock, req)
+        .expect("accept_turn 不应解码历史祖先节点")
+    else {
+        panic!("首次提交第 4 轮必须返回 Accepted");
+    };
+    assert_eq!(detail.input_nodes, vec![NodeId(8)]);
+    assert_eq!(detail.start_node, NodeId(9));
+
+    // 3. 需要全路径上下文的写操作与读投影仍会遍历历史并捕获祖先损坏。
+    assert!(
+        matches!(
+            db.apply_context_op(
+                &lock,
+                ApplyContextOp::new(
+                    sid(1),
+                    project(1),
+                    ContextOp::new(channel("cli"), vec![ContextEdit::omit_node(NodeId(7))])
+                        .unwrap(),
+                    now(),
+                ),
+            ),
+            Err(StoreError::Corruption { .. })
+        ),
+        "apply_context_op 必须保留全路径解析并捕获祖先损坏"
+    );
+
+    db.feed_input(
+        &lock,
+        FeedInput {
+            session_id: sid(1),
+            project_path: project(1),
+            channel: channel("cli"),
+            input: TurnInput::text("为 trigger_turn 准备前置输入".into()).unwrap(),
+            accepted_at: now(),
+            timezone: tz_fallback(),
+            expected_position: Some(NodeId(9)),
+        },
+    )
+    .expect("再次 feed_input 仍不应解码历史祖先节点");
+
+    assert!(
+        matches!(
+            db.trigger_turn(
+                &lock,
+                TriggerTurn {
+                    session_id: sid(1),
+                    turn_id: tid(5),
+                    project_path: project(1),
+                    trigger_channel: channel("cli"),
+                    config: config(),
+                    accepted_at: now(),
+                    settings_version: version,
+                    expected_position: Some(NodeId(10)),
+                },
+            ),
+            Err(StoreError::Corruption { .. })
+        ),
+        "trigger_turn 必须保留全路径解析并捕获祖先损坏"
+    );
+
+    assert!(
+        matches!(
+            db.begin_read()
+                .unwrap()
+                .effective_context(sid(1), NodeId(10)),
+            Err(StoreError::Corruption { .. })
+        ),
+        "读侧有效上下文投影必须捕获祖先损坏"
+    );
+
+    drop(lock);
+    drop(db);
+    assert!(
+        matches!(
+            SessionStore::open(&layout),
+            Err(StoreError::Corruption { .. })
+        ),
+        "SessionStore::open 的全树校验必须捕获祖先损坏"
+    );
+}
