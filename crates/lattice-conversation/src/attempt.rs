@@ -14,7 +14,7 @@ use crate::tool_call::ToolCallValidation;
 /// for Session diagnosis but produces no invocation slot, `InvocationId`, or
 /// conversation-tree content.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum AttemptRejection {
     /// The provider finished (`Done`) but at least one ToolCall in the
     /// complete batch is invalid.
@@ -29,7 +29,7 @@ pub enum AttemptRejection {
 /// Partial reasoning or assistant output from an interrupted attempt is
 /// diagnostic state, not committed conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum AttemptInterruption {
     /// A stream error after the first stream event (never retried).
     StreamError,

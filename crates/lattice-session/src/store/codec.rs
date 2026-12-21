@@ -48,17 +48,18 @@ pub(super) fn attach_path<T>(path: &std::path::Path, result: Result<T>) -> Resul
 }
 
 pub(super) fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    serde_json::to_value(value)
-        .map(|v| lattice_conversation::canonical_json(&v).into_bytes())
+    lattice_conversation::to_canonical_json_vec(value)
         .map_err(|_| invalid("record", "serialization failed"))
 }
-pub(super) fn encode<T: Serialize + DeserializeOwned>(value: &T) -> Result<Vec<u8>> {
-    let mut out = VERSION.to_be_bytes().to_vec();
-    out.extend(canonical(value)?);
-    // 按最终记录（而非独立参数/结果）走同一解码路径，保留递归保护。
-    // 编码失败仍是输入拒绝；persist 的未提交事务整体丢弃，不污染已存事实。
-    decode::<T>("record", "candidate", &out)
-        .map_err(|_| invalid("record", "encoded record exceeds decoding conditions"))?;
+pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&VERSION.to_be_bytes());
+    lattice_conversation::write_canonical_json(value, &mut out).map_err(|err| match err {
+        lattice_conversation::CanonicalJsonError::RecursionLimitExceeded => {
+            invalid("record", "encoded record exceeds decoding conditions")
+        }
+        _ => invalid("record", "serialization failed"),
+    })?;
     Ok(out)
 }
 pub(super) fn split_version_header<'a>(
@@ -92,11 +93,7 @@ pub(super) fn payload<'a>(table: &str, key: &str, bytes: &'a [u8]) -> Result<&'a
     Ok(payload)
 }
 
-pub(super) fn decode<T: DeserializeOwned + Serialize>(
-    table: &str,
-    key: &str,
-    bytes: &[u8],
-) -> Result<T> {
+pub(super) fn decode<T: DeserializeOwned>(table: &str, key: &str, bytes: &[u8]) -> Result<T> {
     decode_json(table, key, payload(table, key, bytes)?)
 }
 
@@ -104,20 +101,9 @@ pub(super) fn decode_value(table: &str, key: &str, bytes: &[u8]) -> Result<serde
     serde_json::from_slice(bytes).map_err(|_| corrupt(table, key, "记录编码无效"))
 }
 
-pub(super) fn decode_json<T: DeserializeOwned + Serialize>(
-    table: &str,
-    key: &str,
-    bytes: &[u8],
-) -> Result<T> {
+pub(super) fn decode_json<T: DeserializeOwned>(table: &str, key: &str, bytes: &[u8]) -> Result<T> {
     // 不回显 serde 错误，避免未知字段或枚举值泄露记录正文。
-    let error = || corrupt(table, key, "记录编码无效");
-    let wire = decode_value(table, key, bytes)?;
-    let record: T = serde_json::from_slice(bytes).map_err(|_| error())?;
-    let known = serde_json::to_value(&record).map_err(|_| error())?;
-    if !retains_fields(&wire, &known) {
-        return Err(error());
-    }
-    Ok(record)
+    serde_json::from_slice(bytes).map_err(|_| corrupt(table, key, "记录编码无效"))
 }
 
 pub(super) struct MetaVersion {
@@ -151,8 +137,9 @@ pub(super) fn read_meta_version(
 }
 
 pub(super) fn decode_session_settings(key: &str, bytes: &[u8]) -> Result<SessionSettings> {
-    let settings: SessionSettings = decode("session_settings", key, bytes)?;
-    if canonical(&settings)? != payload("session_settings", key, bytes)? {
+    let raw = payload("session_settings", key, bytes)?;
+    let settings: SessionSettings = decode_json("session_settings", key, raw)?;
+    if canonical(&settings)? != raw {
         return Err(corrupt(
             "session_settings",
             key,
@@ -160,26 +147,6 @@ pub(super) fn decode_session_settings(key: &str, bytes: &[u8]) -> Result<Session
         ));
     }
     Ok(settings)
-}
-
-// 复用类型的 Deserialize 不一定 deny_unknown_fields（包括内部 tag 缓冲后的结构）。
-// 对照该类型实际序列化的字段树，拒绝被悄悄丢弃的字段；JSON 内容自身保留全部键。
-fn retains_fields(wire: &serde_json::Value, known: &serde_json::Value) -> bool {
-    use serde_json::Value;
-    // 完整保留的子树（尤其是用户 JSON）无需解释字段名。
-    if wire == known {
-        return true;
-    }
-    match (wire, known) {
-        (Value::Object(w), Value::Object(k)) => w.iter().all(|(name, value)| {
-            k.get(name)
-                .is_some_and(|expected| retains_fields(value, expected))
-        }),
-        (Value::Array(w), Value::Array(k)) => {
-            w.len() == k.len() && w.iter().zip(k).all(|(w, k)| retains_fields(w, k))
-        }
-        _ => true,
-    }
 }
 
 pub(super) fn node_key(session: SessionId, node: NodeId) -> [u8; 40] {
@@ -222,8 +189,9 @@ pub(super) fn encode_blob(bytes: &[u8]) -> Vec<u8> {
     out
 }
 pub(super) fn decode_blob_meta(key: &str, bytes: &[u8]) -> Result<BlobMeta> {
-    let meta: BlobMeta = decode("blob_meta", key, bytes)?;
-    if canonical(&meta)? != payload("blob_meta", key, bytes)? {
+    let raw = payload("blob_meta", key, bytes)?;
+    let meta: BlobMeta = decode_json("blob_meta", key, raw)?;
+    if canonical(&meta)? != raw {
         return Err(corrupt("blob_meta", key, "图片元数据编码非规范 JSON"));
     }
     if meta.byte_length == 0 || meta.byte_length > lattice_conversation::MAX_IMAGE_BYTES as u64 {
@@ -263,6 +231,7 @@ pub(super) fn table_error(e: redb::TableError) -> StoreError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct BlobMeta {
     pub media_type: lattice_conversation::ImageMediaType,
     pub byte_length: u64,

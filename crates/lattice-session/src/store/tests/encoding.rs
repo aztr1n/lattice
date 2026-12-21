@@ -463,3 +463,114 @@ fn completed_reason_rejects_missing_or_noncanonical_values() {
         "详情同样拒绝缺少 finish_reason 键"
     );
 }
+
+#[test]
+fn streaming_encode_matches_value_canonical_and_enforces_depth_limit() {
+    let (_d, _l, db) = store();
+    let (lock, calls) = running(&db, sid(1), tid(1), 1, 1);
+    finish(
+        &db,
+        &lock,
+        &calls.bindings[0],
+        failed_reply("execution_failed"),
+    );
+    let r = records(&db);
+
+    let assert_exact_canonical = |bytes: Vec<u8>, value: serde_json::Value, label: &str| {
+        let mut expected = VERSION.to_be_bytes().to_vec();
+        expected.extend_from_slice(lattice_conversation::canonical_json(&value).as_bytes());
+        assert_eq!(bytes, expected, "{label}");
+    };
+
+    assert_exact_canonical(
+        encode(&r.sessions[&sid(1)]).unwrap(),
+        serde_json::to_value(&r.sessions[&sid(1)]).unwrap(),
+        "session_record",
+    );
+    assert_exact_canonical(
+        encode(&r.nodes[&(sid(1), NodeId(2))]).unwrap(),
+        serde_json::to_value(&r.nodes[&(sid(1), NodeId(2))]).unwrap(),
+        "step_node",
+    );
+    assert_exact_canonical(
+        encode(&config().stored()).unwrap(),
+        serde_json::to_value(config().stored()).unwrap(),
+        "stored_turn_config",
+    );
+    let blob_meta = BlobMeta {
+        media_type: lattice_conversation::ImageMediaType::Png,
+        byte_length: 128,
+    };
+    assert_exact_canonical(
+        encode(&blob_meta).unwrap(),
+        serde_json::to_value(blob_meta).unwrap(),
+        "blob_meta",
+    );
+
+    let mut at_limit = json!(0);
+    for _ in 0..127 {
+        at_limit = serde_json::Value::Array(vec![at_limit]);
+    }
+    let encoded_ok = encode(&at_limit).expect("depth 127 must encode");
+    assert_eq!(
+        decode::<serde_json::Value>("test", "depth127", &encoded_ok).unwrap(),
+        at_limit
+    );
+
+    let over_limit = serde_json::Value::Array(vec![at_limit]);
+    assert!(matches!(
+        encode(&over_limit),
+        Err(StoreError::InvalidInput {
+            field: "record",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn decode_is_single_pass_without_reserialization() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DESERIALIZE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static SERIALIZE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SinglePassProbe {
+        value: u64,
+    }
+
+    impl serde::Serialize for SinglePassProbe {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            _serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            SERIALIZE_CALLS.fetch_add(1, Ordering::SeqCst);
+            panic!("decode must not re-serialize decoded records");
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SinglePassProbe {
+        fn deserialize<D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            DESERIALIZE_CALLS.fetch_add(1, Ordering::SeqCst);
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                value: u64,
+            }
+            let wire = Wire::deserialize(deserializer)?;
+            Ok(Self { value: wire.value })
+        }
+    }
+
+    DESERIALIZE_CALLS.store(0, Ordering::SeqCst);
+    SERIALIZE_CALLS.store(0, Ordering::SeqCst);
+
+    let mut bytes = VERSION.to_be_bytes().to_vec();
+    bytes.extend_from_slice(br#"{"value":42}"#);
+    let probe: SinglePassProbe = decode("probe", "single", &bytes).unwrap();
+    assert_eq!(probe, SinglePassProbe { value: 42 });
+    assert_eq!(DESERIALIZE_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(SERIALIZE_CALLS.load(Ordering::SeqCst), 0);
+}
