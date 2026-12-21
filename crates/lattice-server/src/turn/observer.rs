@@ -303,6 +303,59 @@ impl ObserverSink {
     pub(crate) fn notify_without_marking(&self) {
         self.changed.send_replace(());
     }
+    /// 仅当本次唤醒不含任何持久化重读或节点变更时，在内存中直接捕获未发送的文本增量。
+    /// 若存在持久化标志或 `pending` 非空，返回 `None` 且不消费任何游标标志，由调用方回退到阻塞 `capture`。
+    pub(crate) fn try_capture_text(
+        &self,
+        store: &SessionStore,
+        session_id: lattice_conversation::SessionId,
+        cursor: &Mutex<PushState>,
+    ) -> Option<Vec<ViewUpdate>> {
+        let attempt = {
+            let state = self.state.lock().expect("observation lock");
+            let cursor = cursor.lock().expect("push state lock");
+            if cursor.initial
+                || cursor.reload
+                || cursor.path_replaced
+                || cursor.head_changed
+                || !cursor.pending.is_empty()
+            {
+                return None;
+            }
+            state
+                .attempt
+                .as_ref()
+                .zip(state.current)
+                .map(|(attempt, node)| {
+                    let offset = cursor
+                        .sent
+                        .filter(|(sent_node, sent_attempt, _)| {
+                            *sent_node == node && *sent_attempt == attempt.key.attempt_ordinal
+                        })
+                        .map_or(0, |(_, _, offset)| offset);
+                    (
+                        attempt.key,
+                        node,
+                        offset,
+                        suffix(&attempt.segments, offset).0,
+                    )
+                })
+        };
+        let mut updates = Vec::new();
+        if let Some((key, node, offset, segments)) = attempt
+            && !segments.is_empty()
+            && store.attempt_is_sent(session_id, node, key)
+        {
+            updates.push(ViewUpdate::Text(TextUpdate {
+                node,
+                attempt: key.attempt_ordinal,
+                offset,
+                segments,
+            }));
+        }
+        Some(updates)
+    }
+
     /// 锁内只复制尚未发送的文字，再开启读事务，避免阻塞模型回调。
     pub(crate) fn capture(
         &self,

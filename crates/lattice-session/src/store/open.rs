@@ -168,11 +168,15 @@ impl SessionStore {
         let records = codec::attach_path(&path, codec::load_read(&read))?;
         validate::records(&records)?;
         drop(read);
+        let active_sent = collect_active_sent(&records);
         Ok(Self {
             db,
             layout,
             path,
             write_disabled: Mutex::new(false),
+            active_sent: RwLock::new(active_sent),
+            #[cfg(any(test, feature = "test-utils"))]
+            read_tx_count: AtomicU64::new(0),
         })
     }
 
@@ -275,6 +279,8 @@ impl SessionStore {
         Self::open(&layout)
     }
     pub fn begin_read(&self) -> Result<SessionRead> {
+        #[cfg(any(test, feature = "test-utils"))]
+        self.read_tx_count.fetch_add(1, Ordering::Relaxed);
         Ok(SessionRead {
             tx: self.db.begin_read()?,
             path: self.path.clone(),
@@ -306,4 +312,33 @@ impl SessionStore {
             Ok(())
         }
     }
+}
+
+/// 打开已有库时从已校验记录初始化各会话当前位置上仍处于 `Sent` 状态的尝试。
+fn collect_active_sent(records: &Records) -> HashMap<SessionId, (NodeId, ModelAttemptKey)> {
+    let mut active_sent = HashMap::new();
+    for (&session_id, session) in &records.sessions {
+        let Some(Node::Step {
+            turn_id,
+            step_ordinal,
+            progress: StepProgress::Requesting,
+            attempts,
+            ..
+        }) = records.nodes.get(&(session_id, session.current))
+        else {
+            continue;
+        };
+        if attempts
+            .last()
+            .is_some_and(|attempt| matches!(attempt.progress, AttemptProgress::Sent))
+        {
+            let key = ModelAttemptKey {
+                turn_id: *turn_id,
+                model_step_ordinal: *step_ordinal,
+                attempt_ordinal: (attempts.len() - 1) as u32,
+            };
+            active_sent.insert(session_id, (session.current, key));
+        }
+    }
+    active_sent
 }

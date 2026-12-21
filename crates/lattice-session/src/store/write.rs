@@ -244,12 +244,29 @@ impl Records {
     }
 }
 
+enum ActiveSentUpdate {
+    Unchanged,
+    Set(SessionId, NodeId, ModelAttemptKey),
+    Clear(SessionId),
+}
+
 impl SessionStore {
     fn write<T>(
         &self,
         lock: &SessionExecutionLock,
         selection: Selection,
         f: impl FnOnce(&mut Records, &redb::WriteTransaction) -> Result<T>,
+    ) -> Result<T> {
+        self.write_with_sent(lock, selection, |r, tx| {
+            Ok((f(r, tx)?, ActiveSentUpdate::Unchanged))
+        })
+    }
+
+    fn write_with_sent<T>(
+        &self,
+        lock: &SessionExecutionLock,
+        selection: Selection,
+        f: impl FnOnce(&mut Records, &redb::WriteTransaction) -> Result<(T, ActiveSentUpdate)>,
     ) -> Result<T> {
         self.check_lock(lock, lock.session_id)?;
         // 必须在 begin_write 前取得健康锁；commit 释放 redb 写者后仍不能让等待者抢跑。
@@ -259,7 +276,7 @@ impl SessionStore {
         let (before, mut scope) =
             codec::attach_path(&self.path, local::write(&tx, lock.session_id, selection))?;
         let mut after = before.clone();
-        let value = f(&mut after, &tx)?;
+        let (value, sent_update) = f(&mut after, &tx)?;
         for &(session_id, node_id) in after.nodes.keys() {
             if session_id == scope.session && !before.nodes.contains_key(&(session_id, node_id)) {
                 scope.nodes.insert(node_id);
@@ -271,7 +288,7 @@ impl SessionStore {
             return Ok(value);
         }
         codec::attach_path(&self.path, codec::persist(&tx, &before, &after))?;
-        self.commit_write(disabled, tx, value)
+        self.commit_write(disabled, tx, value, sent_update)
     }
 
     fn commit_write<T>(
@@ -279,6 +296,7 @@ impl SessionStore {
         mut disabled: std::sync::MutexGuard<'_, bool>,
         tx: redb::WriteTransaction,
         value: T,
+        sent_update: ActiveSentUpdate,
     ) -> Result<T> {
         #[cfg(test)]
         write_probe(WriteStage::BeforeCommit);
@@ -286,7 +304,25 @@ impl SessionStore {
         #[cfg(test)]
         write_probe(WriteStage::CommitReturned);
         match committed {
-            Ok(()) => Ok(value),
+            Ok(()) => {
+                // 仅在事务确认提交后、释放健康锁前更新内存 `Sent` 状态，避免失败或回滚污染缓存。
+                match sent_update {
+                    ActiveSentUpdate::Unchanged => {}
+                    ActiveSentUpdate::Set(session_id, node_id, key) => {
+                        self.active_sent
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(session_id, (node_id, key));
+                    }
+                    ActiveSentUpdate::Clear(session_id) => {
+                        self.active_sent
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .remove(&session_id);
+                    }
+                }
+                Ok(value)
+            }
             Err(source) => {
                 *disabled = true;
                 Err(commit_error(source))
@@ -368,14 +404,14 @@ impl SessionStore {
         after.node_tip = None;
         validate::local(&after, &scope)?;
         codec::attach_path(&self.path, codec::delete_draft(&tx, s))?;
-        self.commit_write(disabled, tx, true)
+        self.commit_write(disabled, tx, true, ActiveSentUpdate::Clear(s))
     }
 
     /// 纯投喂一条上下文输入（不开启 Turn）。
     pub fn feed_input(&self, lock: &SessionExecutionLock, req: FeedInput) -> Result<NodeId> {
         self.check_lock(lock, req.session_id)?;
         let path = self.path.clone();
-        self.write(lock, Selection::Session, |r, tx| {
+        self.write_with_sent(lock, Selection::Session, |r, tx| {
             let s = req.session_id;
             let session = r.sessions.get(&s).ok_or_else(|| missing("session", s))?;
             check_binding(session, &req.project_path)?;
@@ -397,7 +433,7 @@ impl SessionStore {
             let session = r.sessions.get_mut(&s).expect("session exists");
             session.current = node_id;
             session.updated_at = req.accepted_at;
-            Ok(node_id)
+            Ok((node_id, ActiveSentUpdate::Clear(s)))
         })
     }
 
@@ -447,7 +483,7 @@ impl SessionStore {
         }
 
         let path = self.path.clone();
-        self.write(lock, Selection::Session, |r, tx| {
+        self.write_with_sent(lock, Selection::Session, |r, tx| {
             let s = req.session_id;
             let session = r.sessions.get(&s).ok_or_else(|| missing("session", s))?;
             check_binding(session, &req.project_path)?;
@@ -502,7 +538,7 @@ impl SessionStore {
             let session = r.sessions.get_mut(&s).expect("session exists");
             session.current = node_id;
             session.updated_at = req.accepted_at;
-            Ok(node_id)
+            Ok((node_id, ActiveSentUpdate::Clear(s)))
         })
     }
 
@@ -514,7 +550,7 @@ impl SessionStore {
     ) -> Result<AcceptedTurn> {
         self.check_lock(lock, req.session_id)?;
         let path = self.path.clone();
-        self.write(lock, Selection::Accept(req.turn_id), |r, tx| {
+        self.write_with_sent(lock, Selection::Accept(req.turn_id), |r, tx| {
             if let Some(&node_ref) = r.turn_index.get(&req.turn_id) {
                 let s = node_ref.session_id;
                 let existing_session = r
@@ -542,7 +578,10 @@ impl SessionStore {
                         turn_id: req.turn_id,
                     });
                 }
-                return Ok(AcceptedTurn::Existing(r.turn_detail(s, req.turn_id)?));
+                return Ok((
+                    AcceptedTurn::Existing(r.turn_detail(s, req.turn_id)?),
+                    ActiveSentUpdate::Unchanged,
+                ));
             }
             validate::config(&req.config)?;
             let s = req.session_id;
@@ -611,7 +650,10 @@ impl SessionStore {
             let session = r.sessions.get_mut(&s).expect("session exists");
             session.current = step_node;
             session.updated_at = req.accepted_at;
-            Ok(AcceptedTurn::Accepted(r.turn_detail(s, req.turn_id)?))
+            Ok((
+                AcceptedTurn::Accepted(r.turn_detail(s, req.turn_id)?),
+                ActiveSentUpdate::Clear(s),
+            ))
         })
     }
 
@@ -623,7 +665,7 @@ impl SessionStore {
         self.check_lock(lock, input.session_id)?;
         validate_turn_input_batch(&input.inputs)?;
         let path = self.path.clone();
-        self.write(lock, Selection::Accept(input.turn_id), |r, tx| {
+        self.write_with_sent(lock, Selection::Accept(input.turn_id), |r, tx| {
             if let Some(&node_ref) = r.turn_index.get(&input.turn_id) {
                 let s = node_ref.session_id;
                 let existing_session = r
@@ -661,7 +703,10 @@ impl SessionStore {
                         turn_id: input.turn_id,
                     });
                 }
-                return Ok(AcceptedTurn::Existing(r.turn_detail(s, input.turn_id)?));
+                return Ok((
+                    AcceptedTurn::Existing(r.turn_detail(s, input.turn_id)?),
+                    ActiveSentUpdate::Unchanged,
+                ));
             }
             validate::config(&input.config)?;
             let s = input.session_id;
@@ -749,7 +794,10 @@ impl SessionStore {
             let session = r.sessions.get_mut(&s).expect("session exists");
             session.current = step_node;
             session.updated_at = input.accepted_at;
-            Ok(AcceptedTurn::Accepted(r.turn_detail(s, input.turn_id)?))
+            Ok((
+                AcceptedTurn::Accepted(r.turn_detail(s, input.turn_id)?),
+                ActiveSentUpdate::Clear(s),
+            ))
         })
     }
 
@@ -760,7 +808,7 @@ impl SessionStore {
         origin: AttemptOrigin,
         now: Timestamp,
     ) -> Result<()> {
-        self.write(lock, Selection::Turn(key.turn_id), |r, _| {
+        self.write_with_sent(lock, Selection::Turn(key.turn_id), |r, _| {
             let (node_id, config, mut step) = r.active_step(lock.session_id, key.turn_id)?;
             validate::attempt_origin(&origin, &config.provider)?;
             if key.model_step_ordinal >= MAX_MODEL_STEPS
@@ -802,7 +850,8 @@ impl SessionStore {
             });
             *updated_at = now;
             r.nodes.insert((lock.session_id, node_id), step);
-            r.touch(lock.session_id, now)
+            r.touch(lock.session_id, now)?;
+            Ok(((), ActiveSentUpdate::Set(lock.session_id, node_id, key)))
         })
     }
 
@@ -827,7 +876,7 @@ impl SessionStore {
                 "non-retryable stop cause must not carry retry delay",
             ));
         }
-        self.write(lock, Selection::Turn(input.key.turn_id), |r, _| {
+        self.write_with_sent(lock, Selection::Turn(input.key.turn_id), |r, _| {
             let (node_id, config, mut step) = r.requesting(lock.session_id, input.key)?;
             let Node::Step {
                 progress,
@@ -865,19 +914,25 @@ impl SessionStore {
                 let next_attempt = attempts.len() as u32;
                 r.nodes.insert((lock.session_id, node_id), step);
                 r.touch(lock.session_id, now)?;
-                Ok(AttemptStopResult::RetryReady { next_attempt })
+                Ok((
+                    AttemptStopResult::RetryReady { next_attempt },
+                    ActiveSentUpdate::Clear(lock.session_id),
+                ))
             } else {
                 *progress = StepProgress::Closed {
                     end: StepEnd::Stop { cause: input.cause },
                 };
                 r.nodes.insert((lock.session_id, node_id), step);
                 r.touch(lock.session_id, now)?;
-                Ok(AttemptStopResult::Closed(Box::new(r.closed_step(
-                    lock.session_id,
-                    input.key.turn_id,
-                    node_id,
-                    None,
-                )?)))
+                Ok((
+                    AttemptStopResult::Closed(Box::new(r.closed_step(
+                        lock.session_id,
+                        input.key.turn_id,
+                        node_id,
+                        None,
+                    )?)),
+                    ActiveSentUpdate::Clear(lock.session_id),
+                ))
             }
         })
     }
@@ -897,7 +952,7 @@ impl SessionStore {
                 "candidate count does not match nonempty batch",
             ));
         }
-        self.write(lock, Selection::Turn(reply.key.turn_id), |r, tx| {
+        self.write_with_sent(lock, Selection::Turn(reply.key.turn_id), |r, tx| {
             let (node_id, config, mut step) = r.requesting(lock.session_id, reply.key)?;
             if let Node::Step { attempts, .. } = &step
                 && attempts.last().expect("sent attempt exists").origin != reply.origin
@@ -1000,15 +1055,18 @@ impl SessionStore {
             *updated_at = now;
             r.nodes.insert((lock.session_id, node_id), step);
             r.touch(lock.session_id, now)?;
-            Ok(RegisteredCalls {
-                node: node_id,
-                key: StepKey {
-                    turn_id: reply.key.turn_id,
-                    ordinal: reply.key.model_step_ordinal,
+            Ok((
+                RegisteredCalls {
+                    node: node_id,
+                    key: StepKey {
+                        turn_id: reply.key.turn_id,
+                        ordinal: reply.key.model_step_ordinal,
+                    },
+                    reply: bound,
+                    bindings,
                 },
-                reply: bound,
-                bindings,
-            })
+                ActiveSentUpdate::Clear(lock.session_id),
+            ))
         })
     }
 
@@ -1176,145 +1234,156 @@ impl SessionStore {
             CloseStep::Continue { key } | CloseStep::StopExecuting { key, .. } => key.turn_id,
             CloseStep::StopBetweenRequests { turn_id, .. } => *turn_id,
         };
-        self.write(lock, Selection::Turn(turn), |r, _| match input {
-            CloseStep::Finish(reply) => {
-                let reply = *reply;
-                validate::assistant(&reply.message)?;
-                if reply.message.tool_calls().next().is_some() {
-                    return Err(invalid("reply", "finish must have no calls"));
-                }
-                let (node_id, _, mut step) = r.requesting(lock.session_id, reply.key)?;
-                if let Node::Step { attempts, .. } = &step
-                    && attempts.last().expect("sent attempt exists").origin != reply.origin
-                {
-                    return Err(invalid("origin", "reply source mismatch"));
-                }
-                validate::reply_origin(&reply.origin, &reply.message)?;
-                let completed = close::completed(&reply);
-                let message = reply
-                    .message
-                    .bind_zero_tool()
-                    .map_err(|_| invalid("reply", "finish contains calls"))?;
-                let Node::Step {
-                    progress,
-                    attempts,
-                    reply: step_reply,
-                    updated_at,
-                    ..
-                } = &mut step
-                else {
-                    unreachable!()
-                };
-                *attempts.last_mut().expect("sent attempt exists") = completed;
-                *step_reply = Some(message);
-                *progress = StepProgress::Closed {
-                    end: StepEnd::Finish,
-                };
-                *updated_at = now;
-                r.nodes.insert((lock.session_id, node_id), step);
-                r.touch(lock.session_id, now)?;
-                r.closed_step(lock.session_id, turn, node_id, None)
-            }
-            CloseStep::Continue { .. } | CloseStep::StopExecuting { .. } => {
-                let (key, stop) = match input {
-                    CloseStep::Continue { key } => (key, None),
-                    CloseStep::StopExecuting { key, stop } => (key, Some(stop)),
-                    _ => unreachable!(),
-                };
-                let (node_id, _, mut step) = r.executing(lock.session_id, key)?;
-                let Node::Step {
-                    progress,
-                    slots,
-                    updated_at,
-                    ..
-                } = &mut step
-                else {
-                    unreachable!()
-                };
-                let batch = close::batch_state(slots)?;
-                let end = match stop {
-                    Some(stop) => batch.end(stop),
-                    None if batch == close::BatchState::Complete => StepEnd::Continue,
-                    None => {
-                        return Err(transition(key.turn_id, "调用未完成或批次已停止，无法继续"));
+        self.write_with_sent(lock, Selection::Turn(turn), |r, _| {
+            let closed = match input {
+                CloseStep::Finish(reply) => {
+                    let reply = *reply;
+                    validate::assistant(&reply.message)?;
+                    if reply.message.tool_calls().next().is_some() {
+                        return Err(invalid("reply", "finish must have no calls"));
                     }
-                };
-                let continues = end == StepEnd::Continue;
-                *progress = StepProgress::Closed { end };
-                *updated_at = now;
-                r.nodes.insert((lock.session_id, node_id), step);
-                if !continues {
+                    let (node_id, _, mut step) = r.requesting(lock.session_id, reply.key)?;
+                    if let Node::Step { attempts, .. } = &step
+                        && attempts.last().expect("sent attempt exists").origin != reply.origin
+                    {
+                        return Err(invalid("origin", "reply source mismatch"));
+                    }
+                    validate::reply_origin(&reply.origin, &reply.message)?;
+                    let completed = close::completed(&reply);
+                    let message = reply
+                        .message
+                        .bind_zero_tool()
+                        .map_err(|_| invalid("reply", "finish contains calls"))?;
+                    let Node::Step {
+                        progress,
+                        attempts,
+                        reply: step_reply,
+                        updated_at,
+                        ..
+                    } = &mut step
+                    else {
+                        unreachable!()
+                    };
+                    *attempts.last_mut().expect("sent attempt exists") = completed;
+                    *step_reply = Some(message);
+                    *progress = StepProgress::Closed {
+                        end: StepEnd::Finish,
+                    };
+                    *updated_at = now;
+                    r.nodes.insert((lock.session_id, node_id), step);
                     r.touch(lock.session_id, now)?;
-                    return r.closed_step(lock.session_id, key.turn_id, node_id, None);
+                    r.closed_step(lock.session_id, turn, node_id, None)?
                 }
-                let next_node_id = r.next_node(lock.session_id)?;
-                // 确定结果的批次继续结束；外部停止写到下一步，同次提交保留已决定的原因。
-                let next_stop = stop.map(StopCause::from).or_else(|| {
-                    (key.ordinal + 1 == MAX_MODEL_STEPS).then_some(StopCause::ModelStepLimit)
-                });
-                r.nodes.insert(
-                    (lock.session_id, next_node_id),
-                    Node::Step {
-                        parent: node_id,
-                        turn_id: key.turn_id,
-                        step_ordinal: key.ordinal + 1,
-                        turn_start: None,
-                        progress: match next_stop {
-                            Some(cause) => StepProgress::Closed {
-                                end: StepEnd::Stop { cause },
-                            },
-                            None => StepProgress::Reserved,
-                        },
-                        attempts: Vec::new(),
-                        reply: None,
-                        slots: Vec::new(),
-                        updated_at: now,
-                    },
-                );
-                r.sessions
-                    .get_mut(&lock.session_id)
-                    .expect("session exists")
-                    .current = next_node_id;
-                r.touch(lock.session_id, now)?;
-                r.closed_step(
-                    lock.session_id,
-                    key.turn_id,
-                    node_id,
-                    Some(NodeRef {
-                        session_id: lock.session_id,
-                        node: next_node_id,
-                    }),
-                )
-            }
-            CloseStep::StopBetweenRequests { turn_id, cause } => {
-                let (node_id, _, mut step) = r.active_step(lock.session_id, turn_id)?;
-                let Node::Step {
-                    progress,
-                    attempts,
-                    updated_at,
-                    ..
-                } = &mut step
-                else {
-                    unreachable!()
-                };
-                let between_ready = match progress {
-                    StepProgress::Reserved => attempts.is_empty(),
-                    StepProgress::Requesting => {
-                        attempts.last().is_some_and(|a| a.retry_delay_ms.is_some())
+                CloseStep::Continue { .. } | CloseStep::StopExecuting { .. } => {
+                    let (key, stop) = match input {
+                        CloseStep::Continue { key } => (key, None),
+                        CloseStep::StopExecuting { key, stop } => (key, Some(stop)),
+                        _ => unreachable!(),
+                    };
+                    let (node_id, _, mut step) = r.executing(lock.session_id, key)?;
+                    let Node::Step {
+                        progress,
+                        slots,
+                        updated_at,
+                        ..
+                    } = &mut step
+                    else {
+                        unreachable!()
+                    };
+                    let batch = close::batch_state(slots)?;
+                    let end = match stop {
+                        Some(stop) => batch.end(stop),
+                        None if batch == close::BatchState::Complete => StepEnd::Continue,
+                        None => {
+                            return Err(transition(
+                                key.turn_id,
+                                "调用未完成或批次已停止，无法继续",
+                            ));
+                        }
+                    };
+                    let continues = end == StepEnd::Continue;
+                    *progress = StepProgress::Closed { end };
+                    *updated_at = now;
+                    r.nodes.insert((lock.session_id, node_id), step);
+                    if !continues {
+                        r.touch(lock.session_id, now)?;
+                        return Ok((
+                            r.closed_step(lock.session_id, key.turn_id, node_id, None)?,
+                            ActiveSentUpdate::Clear(lock.session_id),
+                        ));
                     }
-                    _ => false,
-                };
-                if !matches!(cause, StopCause::Cancelled | StopCause::Deadline) || !between_ready {
-                    return Err(transition(turn_id, "invalid between-request stop"));
+                    let next_node_id = r.next_node(lock.session_id)?;
+                    // 确定结果的批次继续结束；外部停止写到下一步，同次提交保留已决定的原因。
+                    let next_stop = stop.map(StopCause::from).or_else(|| {
+                        (key.ordinal + 1 == MAX_MODEL_STEPS).then_some(StopCause::ModelStepLimit)
+                    });
+                    r.nodes.insert(
+                        (lock.session_id, next_node_id),
+                        Node::Step {
+                            parent: node_id,
+                            turn_id: key.turn_id,
+                            step_ordinal: key.ordinal + 1,
+                            turn_start: None,
+                            progress: match next_stop {
+                                Some(cause) => StepProgress::Closed {
+                                    end: StepEnd::Stop { cause },
+                                },
+                                None => StepProgress::Reserved,
+                            },
+                            attempts: Vec::new(),
+                            reply: None,
+                            slots: Vec::new(),
+                            updated_at: now,
+                        },
+                    );
+                    r.sessions
+                        .get_mut(&lock.session_id)
+                        .expect("session exists")
+                        .current = next_node_id;
+                    r.touch(lock.session_id, now)?;
+                    r.closed_step(
+                        lock.session_id,
+                        key.turn_id,
+                        node_id,
+                        Some(NodeRef {
+                            session_id: lock.session_id,
+                            node: next_node_id,
+                        }),
+                    )?
                 }
-                *progress = StepProgress::Closed {
-                    end: StepEnd::Stop { cause },
-                };
-                *updated_at = now;
-                r.nodes.insert((lock.session_id, node_id), step);
-                r.touch(lock.session_id, now)?;
-                r.closed_step(lock.session_id, turn_id, node_id, None)
-            }
+                CloseStep::StopBetweenRequests { turn_id, cause } => {
+                    let (node_id, _, mut step) = r.active_step(lock.session_id, turn_id)?;
+                    let Node::Step {
+                        progress,
+                        attempts,
+                        updated_at,
+                        ..
+                    } = &mut step
+                    else {
+                        unreachable!()
+                    };
+                    let between_ready = match progress {
+                        StepProgress::Reserved => attempts.is_empty(),
+                        StepProgress::Requesting => {
+                            attempts.last().is_some_and(|a| a.retry_delay_ms.is_some())
+                        }
+                        _ => false,
+                    };
+                    if !matches!(cause, StopCause::Cancelled | StopCause::Deadline)
+                        || !between_ready
+                    {
+                        return Err(transition(turn_id, "invalid between-request stop"));
+                    }
+                    *progress = StepProgress::Closed {
+                        end: StepEnd::Stop { cause },
+                    };
+                    *updated_at = now;
+                    r.nodes.insert((lock.session_id, node_id), step);
+                    r.touch(lock.session_id, now)?;
+                    r.closed_step(lock.session_id, turn_id, node_id, None)?
+                }
+            };
+            Ok((closed, ActiveSentUpdate::Clear(lock.session_id)))
         })
     }
 
@@ -1325,7 +1394,7 @@ impl SessionStore {
         project_path: &ProjectPath,
         now: Timestamp,
     ) -> Result<SessionRecord> {
-        self.write(lock, Selection::Node(target), |r, _| {
+        self.write_with_sent(lock, Selection::Node(target), |r, _| {
             let s = r
                 .sessions
                 .get_mut(&lock.session_id)
@@ -1338,7 +1407,7 @@ impl SessionStore {
                 s.current = target;
                 s.updated_at = now;
             }
-            Ok(s.clone())
+            Ok((s.clone(), ActiveSentUpdate::Clear(lock.session_id)))
         })
     }
 }

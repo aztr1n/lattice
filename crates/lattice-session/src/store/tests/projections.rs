@@ -567,3 +567,126 @@ fn log_skips_entire_reply_for_non_finish_steps() {
         assert_eq!(db.begin_read().unwrap().log(sid(1)).unwrap(), expected);
     }
 }
+
+#[test]
+fn store_attempt_is_sent_tracks_commits_clears_reopen_and_rejects_rollbacks() {
+    // 1. start_request、stop_attempt(retry)、register_calls、close_step(Finish)、rewind 及重开恢复。
+    let (_d, layout, db) = store();
+    let lock = db.try_lock_session(sid(1)).unwrap();
+    accept_prepared(&db, &lock, accept(sid(1), tid(1))).unwrap();
+    let k0 = key(tid(1), 0, 0);
+    let reads_before = db.begin_read_count();
+    assert!(!db.attempt_is_sent(sid(1), NodeId(2), k0));
+
+    db.start_request(&lock, k0, origin(), now()).unwrap();
+    assert!(db.attempt_is_sent(sid(1), NodeId(2), k0));
+    assert!(!db.attempt_is_sent(sid(2), NodeId(2), k0));
+    assert!(!db.attempt_is_sent(sid(1), NodeId(1), k0));
+    assert!(!db.attempt_is_sent(sid(1), NodeId(2), key(tid(1), 0, 1)));
+    assert_eq!(
+        db.begin_read_count(),
+        reads_before,
+        "SessionStore::attempt_is_sent 不得打开 redb 读事务"
+    );
+
+    // 校验失败的 stop_attempt 不得清除活跃 Sent 状态。
+    let mut bad_stop = stopped(k0, StopCause::Cancelled);
+    bad_stop.origin = AttemptOrigin {
+        protocol: AttemptProtocol::Responses,
+        provider_id: ProviderId::parse("other").unwrap(),
+    };
+    assert!(db.stop_attempt(&lock, bad_stop, now()).is_err());
+    assert!(db.attempt_is_sent(sid(1), NodeId(2), k0));
+
+    // 可重试停止后清除旧尝试，发起重试后记录新尝试。
+    db.stop_attempt(
+        &lock,
+        stopped(k0, StopCause::ProviderError { retryable: true }),
+        now(),
+    )
+    .unwrap();
+    assert!(!db.attempt_is_sent(sid(1), NodeId(2), k0));
+
+    let k1 = key(tid(1), 0, 1);
+    db.start_request(&lock, k1, origin(), now()).unwrap();
+    assert!(db.attempt_is_sent(sid(1), NodeId(2), k1));
+
+    // register_calls 提交后清除活跃 Sent 状态。
+    let calls = db
+        .register_calls(&lock, reply(k1, 1), &[iid(1)], now())
+        .unwrap();
+    assert!(!db.attempt_is_sent(sid(1), NodeId(2), k1));
+
+    // 完成调用并继续下一步，再验证 close_step(Finish) 提交后清除 Sent。
+    finish(&db, &lock, &calls.bindings[0], ok_reply());
+    let closed = db
+        .close_step(
+            &lock,
+            CloseStep::Continue {
+                key: step(tid(1), 0),
+            },
+            now(),
+        )
+        .unwrap();
+    let step1_node = closed.next_node.unwrap().node;
+    let k_step1 = key(tid(1), 1, 0);
+    db.start_request(&lock, k_step1, origin(), now()).unwrap();
+    assert!(db.attempt_is_sent(sid(1), step1_node, k_step1));
+    db.close_step(&lock, CloseStep::Finish(Box::new(reply(k_step1, 0))), now())
+        .unwrap();
+    assert!(!db.attempt_is_sent(sid(1), step1_node, k_step1));
+
+    // 新一轮在 Sent 状态下关闭重开，open 必须从持久化记录恢复活跃 Sent 状态；rewind 替换路径后清除。
+    accept_prepared(&db, &lock, accept(sid(1), tid(2))).unwrap();
+    let t2_node = NodeId(step1_node.0 + 2);
+    let k_t2 = key(tid(2), 0, 0);
+    db.start_request(&lock, k_t2, origin(), now()).unwrap();
+    assert!(db.attempt_is_sent(sid(1), t2_node, k_t2));
+    drop((lock, db));
+
+    let reopened = SessionStore::open(&layout).unwrap();
+    assert!(
+        reopened.attempt_is_sent(sid(1), t2_node, k_t2),
+        "重开会话库后必须恢复当前节点上未结束的 Sent 尝试"
+    );
+    let lock = reopened.try_lock_session(sid(1)).unwrap();
+    reopened
+        .rewind(&lock, NodeId(0), &project(1), now())
+        .unwrap();
+    assert!(
+        !reopened.attempt_is_sent(sid(1), t2_node, k_t2),
+        "rewind 替换路径提交后必须清除活跃 Sent 尝试"
+    );
+
+    // 2. 提交失败 / 回滚不得破坏内存 Sent 映射。
+    for fault in [FaultPoint::Poisoned, FaultPoint::UnknownBefore] {
+        let (_d, _l, db) = store();
+        let lock = db.try_lock_session(sid(1)).unwrap();
+        accept_prepared(&db, &lock, accept(sid(1), tid(1))).unwrap();
+        let k0 = key(tid(1), 0, 0);
+        assert!(
+            with_fault(fault, || db.start_request(&lock, k0, origin(), now())).is_err(),
+            "注入提交故障应使 start_request 失败"
+        );
+        assert!(
+            !db.attempt_is_sent(sid(1), NodeId(2), k0),
+            "start_request 提交失败不得将尝试记为 Sent"
+        );
+
+        let (_d, _l, db) = store();
+        let lock = db.try_lock_session(sid(1)).unwrap();
+        accept_prepared(&db, &lock, accept(sid(1), tid(1))).unwrap();
+        db.start_request(&lock, k0, origin(), now()).unwrap();
+        assert!(
+            with_fault(fault, || {
+                db.stop_attempt(&lock, stopped(k0, StopCause::Cancelled), now())
+            })
+            .is_err(),
+            "注入提交故障应使 stop_attempt 失败"
+        );
+        assert!(
+            db.attempt_is_sent(sid(1), NodeId(2), k0),
+            "stop_attempt 提交前失败不得误清除内存 Sent 状态"
+        );
+    }
+}

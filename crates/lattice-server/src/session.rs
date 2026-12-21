@@ -149,6 +149,14 @@ impl SessionApi {
         &self,
         operation: impl FnOnce(&Self) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        #[cfg(test)]
+        if let Some(lease) = &self.lease
+            && let Some(manager) = lease.manager.upgrade()
+        {
+            manager
+                .blocking_dispatches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let api = self.clone();
         let result = tokio::task::spawn_blocking(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(&api)))

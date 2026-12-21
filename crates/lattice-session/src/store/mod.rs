@@ -27,13 +27,19 @@ pub use close::{
 };
 use codec::Records;
 pub use input::{TurnInput, TurnInputPart, validate_turn_input_batch};
-use lattice_conversation::{SessionId, TurnId};
+use lattice_conversation::{ModelAttemptKey, SessionId, TurnId};
 use lattice_store::{FlockGuard, StateLayout};
 pub use open::detect_legacy_stores;
 #[cfg(feature = "test-utils")]
 pub use open::with_test_creation_sync_probe;
 pub use settings::*;
-use std::{path::PathBuf, sync::Mutex};
+#[cfg(any(test, feature = "test-utils"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Mutex, RwLock},
+};
 pub use types::*;
 pub use upgrade::{
     BackupCleanupFailure, HardCutInfo, NoMigrationPathInfo, NoMigrationReason, StoreFormatStatus,
@@ -51,6 +57,10 @@ pub struct SessionStore {
     layout: StateLayout,
     path: PathBuf,
     write_disabled: Mutex<bool>,
+    /// 按会话跟踪当前已提交且仍处于 `Sent` 状态的模型尝试，供观察者无事务快路径校验。
+    active_sent: RwLock<HashMap<SessionId, (NodeId, ModelAttemptKey)>>,
+    #[cfg(any(test, feature = "test-utils"))]
+    read_tx_count: AtomicU64,
 }
 /// 在观察锁中取得后即可释放观察锁；解码与传输在锁外进行。
 pub struct SessionRead {
@@ -69,6 +79,21 @@ impl SessionExecutionLock {
 }
 
 impl SessionStore {
+    /// 不打开读事务，O(1) 检查指定会话的尝试当前是否处于已提交的 `Sent` 状态。
+    pub fn attempt_is_sent(&self, session: SessionId, node: NodeId, key: ModelAttemptKey) -> bool {
+        let sent = self
+            .active_sent
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sent.get(&session) == Some(&(node, key))
+    }
+
+    /// 测试与插桩读取当前 `SessionStore` 实例打开 `redb` 读事务的累计次数。
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn begin_read_count(&self) -> u64 {
+        self.read_tx_count.load(Ordering::Relaxed)
+    }
+
     /// 测试在已打开的库中注入节点编码损坏，核验读取投影的实际依赖。
     #[cfg(any(test, feature = "test-utils"))]
     pub fn edit_test_node(

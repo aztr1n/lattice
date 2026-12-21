@@ -1947,11 +1947,15 @@ impl Backend {
             #[cfg(test)]
             tests::pause(&self.gates.capture_before).await;
             let api = self.optional_store().await?.ok_or_else(not_found)?;
-            let sink = observer.clone();
-            let push = cursor.clone();
-            let mut updates = api
-                .blocking(move |api| Ok(sink.capture(&api.store, session_id, &push)?))
-                .await?;
+            let mut updates =
+                if let Some(updates) = observer.try_capture_text(&api.store, session_id, &cursor) {
+                    updates
+                } else {
+                    let sink = observer.clone();
+                    let push = cursor.clone();
+                    api.blocking(move |api| Ok(sink.capture(&api.store, session_id, &push)?))
+                        .await?
+                };
             drop(api);
             #[cfg(test)]
             tests::pause(&self.gates.capture).await;
