@@ -3060,8 +3060,12 @@ async fn clients_are_reused_across_turns_for_same_provider_and_base_url() {
 
 #[tokio::test]
 async fn expired_client_ttl_rebuilds_client_and_opens_new_connection() {
-    tokio::time::pause();
-    let _resume = ResumeClock;
+    async fn advance_clock(duration: Duration) {
+        tokio::time::pause();
+        let _resume = ResumeClock;
+        tokio::time::advance(duration).await;
+    }
+
     let mut server = Server::start(true).await;
     let directory = private_dir();
     configure(directory.path(), &server.url, "chat-completions", "none");
@@ -3084,7 +3088,7 @@ async fn expired_client_ttl_rebuilds_client_and_opens_new_connection() {
     assert_eq!(slot.build_count(), 1);
 
     // 未到 TTL 时，新 Turn 仍复用原客户端与连接。
-    tokio::time::advance(Duration::from_secs(30)).await;
+    advance_clock(Duration::from_secs(30)).await;
     complete(
         gateway
             .open_turn()
@@ -3098,7 +3102,7 @@ async fn expired_client_ttl_rebuilds_client_and_opens_new_connection() {
     assert_eq!(slot.build_count(), 1);
 
     // 超过 TTL 后，下一次请求必须重新构建客户端并建立新连接。
-    tokio::time::advance(Duration::from_secs(31)).await;
+    advance_clock(Duration::from_secs(31)).await;
     complete(
         gateway
             .open_turn()
