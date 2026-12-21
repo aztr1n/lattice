@@ -13,7 +13,7 @@ use crate::provider::config::ProviderRegistry;
 use crate::{LlmEvent, LlmStream, ModelTarget, ReplyOutcome, TokenUsage};
 
 #[derive(Debug, PartialEq)]
-enum Estimate {
+pub(super) enum Estimate {
     Exact(f64),
     Approx(f64),
     Unknown,
@@ -67,7 +67,7 @@ pub(super) fn with_estimated_cost(
     ))
 }
 
-fn estimate_at_finish(
+pub(super) fn estimate_at_finish(
     directory: &Path,
     target: &ModelTarget,
     usage: TokenUsage,
@@ -79,11 +79,8 @@ fn estimate_at_finish(
     let Some(provider) = registry.get(target.model.provider().as_str()) else {
         return unavailable("provider unavailable");
     };
-    let models = Metadata::load(directory).merge(provider);
-    let Some(cost) = models
-        .get(target.model.model().as_str())
-        .and_then(|model| model.cost.as_ref())
-    else {
+    let model = Metadata::load(directory).model(provider, target.model.model().as_str());
+    let Some(cost) = model.as_ref().and_then(|model| model.cost.as_ref()) else {
         // 模型无价不影响已报告的用量完整性。
         tracing::warn!(
             reason = "model price unavailable",
