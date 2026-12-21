@@ -2998,7 +2998,7 @@ async fn reasoning_text_controls_use_the_model_metadata_from_each_resolution() {
 }
 
 #[tokio::test]
-async fn clients_are_reused_only_within_the_same_turn_provider_and_base_url() {
+async fn clients_are_reused_across_turns_for_same_provider_and_base_url() {
     let mut server = Server::start(true).await;
     let directory = private_dir();
     configure(directory.path(), &server.url, "chat-completions", "none");
@@ -3029,7 +3029,16 @@ async fn clients_are_reused_only_within_the_same_turn_provider_and_base_url() {
             .unwrap(),
     )
     .await;
-    assert_eq!(server.next().await.connection, 3);
+    assert_eq!(
+        server.next().await.connection,
+        1,
+        "同一网关下连续 Turn 访问相同 (ProviderId, base_url) 应复用同一条 TCP 连接"
+    );
+    assert_eq!(
+        client_slot(&another_turn, &server.url).build_count(),
+        1,
+        "跨轮次复用不应重复构建 HTTP 客户端"
+    );
     configure(
         directory.path(),
         &server.url.replace("/v1", "/changed"),
@@ -3037,14 +3046,297 @@ async fn clients_are_reused_only_within_the_same_turn_provider_and_base_url() {
         "none",
     );
     complete(
-        turn.stream_chat(request("test"), StreamControl::default())
+        gateway
+            .open_turn()
+            .stream_chat(request("test"), StreamControl::default())
             .await
             .unwrap(),
     )
     .await;
     let changed = server.next().await;
-    assert_eq!(changed.connection, 4);
+    assert_eq!(changed.connection, 3);
     assert_eq!(changed.path, "/changed/chat/completions");
+}
+
+#[tokio::test]
+async fn expired_client_ttl_rebuilds_client_and_opens_new_connection() {
+    tokio::time::pause();
+    let _resume = ResumeClock;
+    let mut server = Server::start(true).await;
+    let directory = private_dir();
+    configure(directory.path(), &server.url, "chat-completions", "none");
+    let ttl = Duration::from_secs(60);
+    let gateway = RequestGateway::new(directory.path().into(), vec![TLS.ca_der.clone()])
+        .unwrap()
+        .with_client_cache_limits(32, ttl);
+
+    let first_turn = gateway.open_turn();
+    complete(
+        first_turn
+            .stream_chat(request("test"), StreamControl::default())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let first_conn = server.next().await.connection;
+    let slot = client_slot(&first_turn, &server.url);
+    assert_eq!(slot.generation(), Some(1));
+    assert_eq!(slot.build_count(), 1);
+
+    // 未到 TTL 时，新 Turn 仍复用原客户端与连接。
+    tokio::time::advance(Duration::from_secs(30)).await;
+    complete(
+        gateway
+            .open_turn()
+            .stream_chat(request("test"), StreamControl::default())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(server.next().await.connection, first_conn);
+    assert_eq!(slot.generation(), Some(1));
+    assert_eq!(slot.build_count(), 1);
+
+    // 超过 TTL 后，下一次请求必须重新构建客户端并建立新连接。
+    tokio::time::advance(Duration::from_secs(31)).await;
+    complete(
+        gateway
+            .open_turn()
+            .stream_chat(request("test"), StreamControl::default())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let rebuilt_conn = server.next().await.connection;
+    assert_ne!(rebuilt_conn, first_conn, "TTL 过期后应建立新的连接");
+    assert_eq!(slot.generation(), Some(2), "TTL 过期后应递增客户端代际");
+    assert_eq!(
+        slot.build_count(),
+        2,
+        "TTL 过期后应触发一次全新的客户端构建"
+    );
+}
+
+#[tokio::test]
+async fn client_cache_evicts_least_recently_used_endpoint_when_full() {
+    let mut server = Server::start(true).await;
+    let directory = private_dir();
+    let base_a = server.url.clone();
+    let base_b = server.url.replace("/v1", "/b");
+    let base_c = server.url.replace("/v1", "/c");
+    std::fs::write(
+        directory.path().join("providers.toml"),
+        format!(
+            "[metadata]\nauto_refresh = false\n\
+             [providers.a]\nprotocol = 'chat-completions'\nbase_url = '{base_a}'\nauth = 'none'\n\
+             [providers.b]\nprotocol = 'chat-completions'\nbase_url = '{base_b}'\nauth = 'none'\n\
+             [providers.c]\nprotocol = 'chat-completions'\nbase_url = '{base_c}'\nauth = 'none'\n"
+        ),
+    )
+    .unwrap();
+    let gateway = RequestGateway::new(directory.path().into(), vec![TLS.ca_der.clone()])
+        .unwrap()
+        .with_client_cache_limits(2, Duration::from_secs(300));
+
+    // 先访问 a，再访问 b，缓存满 2 个槽位：{a, b}。
+    complete(
+        gateway
+            .open_turn()
+            .stream_chat(request("a"), StreamControl::default())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let conn_a = server.next().await.connection;
+    complete(
+        gateway
+            .open_turn()
+            .stream_chat(request("b"), StreamControl::default())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let conn_b = server.next().await.connection;
+    assert_eq!(gateway.clients.len(), 2);
+
+    // 再次访问 a，使 b 成为最久未使用的槽位。
+    complete(
+        gateway
+            .open_turn()
+            .stream_chat(request("a"), StreamControl::default())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(server.next().await.connection, conn_a);
+
+    // 访问 c 应淘汰 b，缓存保持 2 个槽位：{a, c}。
+    complete(
+        gateway
+            .open_turn()
+            .stream_chat(request("c"), StreamControl::default())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let conn_c = server.next().await.connection;
+    assert_ne!(conn_c, conn_a);
+    assert_ne!(conn_c, conn_b);
+    assert_eq!(gateway.clients.len(), 2);
+    assert!(
+        gateway
+            .clients
+            .get(&(crate::ProviderId::parse("a").unwrap(), base_a.clone()))
+            .is_some(),
+        "最近使用过的槽位 a 不应被淘汰"
+    );
+    assert!(
+        gateway
+            .clients
+            .get(&(crate::ProviderId::parse("b").unwrap(), base_b.clone()))
+            .is_none(),
+        "最久未使用的槽位 b 应被淘汰"
+    );
+
+    // a 仍复用旧连接；重新访问 b 必须建立新连接。
+    complete(
+        gateway
+            .open_turn()
+            .stream_chat(request("a"), StreamControl::default())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(server.next().await.connection, conn_a);
+    complete(
+        gateway
+            .open_turn()
+            .stream_chat(request("b"), StreamControl::default())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let conn_b_rebuilt = server.next().await.connection;
+    assert_ne!(conn_b_rebuilt, conn_b, "被 LRU 淘汰后的槽位应重新建立连接");
+    assert_eq!(gateway.clients.len(), 2);
+}
+
+#[tokio::test]
+async fn stale_generation_eviction_does_not_discard_rebuilt_client() {
+    let mut server = Server::start(false).await;
+    let directory = private_dir();
+    configure(directory.path(), &server.url, "chat-completions", "none");
+    let gateway = RequestGateway::new(directory.path().into(), Vec::new()).unwrap();
+
+    // 流 1 使用代际 1，且停留在首个 chunk 上尚未结束。
+    let release = server.respond_with_tail(
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".len(),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"
+        ),
+        format!("{:x}\r\n{DONE}\r\n0\r\n\r\n", DONE.len()),
+    );
+    let mut stream_gen1 = gateway
+        .open_turn()
+        .stream_chat(request("test"), StreamControl::default())
+        .await
+        .unwrap();
+    assert_eq!(stream_gen1.next().await, Some(LlmEvent::Started));
+    assert_eq!(
+        stream_gen1.next().await,
+        Some(LlmEvent::Delta(crate::LiveDelta::Text("hi".into())))
+    );
+    server.next().await;
+
+    let slot = gateway
+        .clients
+        .get(&(
+            crate::ProviderId::parse("test").unwrap(),
+            server.url.clone(),
+        ))
+        .unwrap();
+    assert_eq!(slot.generation(), Some(1));
+
+    // 模拟代际 1 已被另一次失败淘汰，随后的请求重建并安装了代际 2。
+    slot.forget_generation(1);
+    assert!(!slot.is_cached());
+    complete(
+        gateway
+            .open_turn()
+            .stream_chat(request("test"), StreamControl::default())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let conn_gen2 = server.next().await.connection;
+    assert_eq!(slot.generation(), Some(2));
+
+    // 此时丢弃未完成的流 1（持有代际 1 的 ForgetUnlessDone），不应误删代际 2。
+    drop(stream_gen1);
+    drop(release);
+    assert_eq!(
+        slot.generation(),
+        Some(2),
+        "旧代际的 ForgetUnlessDone 不得淘汰已重建的新代际"
+    );
+    complete(
+        gateway
+            .open_turn()
+            .stream_chat(request("test"), StreamControl::default())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        server.next().await.connection,
+        conn_gen2,
+        "代际 2 应继续被后续轮次复用"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_cold_turns_deduplicate_client_setup() {
+    let mut server = Server::start(true).await;
+    let directory = private_dir();
+    configure(directory.path(), &server.url, "chat-completions", "none");
+    let gateway =
+        Arc::new(RequestGateway::new(directory.path().into(), vec![TLS.ca_der.clone()]).unwrap());
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let gateway = Arc::clone(&gateway);
+        handles.push(tokio::spawn(async move {
+            complete(
+                gateway
+                    .open_turn()
+                    .stream_chat(request("test"), StreamControl::default())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    for _ in 0..8 {
+        server.next().await;
+    }
+
+    let slot = gateway
+        .clients
+        .get(&(
+            crate::ProviderId::parse("test").unwrap(),
+            server.url.clone(),
+        ))
+        .unwrap();
+    assert_eq!(
+        slot.build_count(),
+        1,
+        "并发冷启动同一 (ProviderId, base_url) 槽位只应触发一次 provider_client 构建"
+    );
+    assert_eq!(slot.generation(), Some(1));
 }
 
 struct ResumeClock;
@@ -3380,11 +3672,8 @@ async fn stream_control_reaches_the_shared_reply_assembler() {
 
 fn client_slot(turn: &GatewayTurn, url: &str) -> Arc<TurnClient> {
     turn.clients
-        .lock()
-        .unwrap()
         .get(&(crate::ProviderId::parse("test").unwrap(), url.to_owned()))
         .unwrap()
-        .clone()
 }
 
 fn sample_png_16() -> (lattice_conversation::ImageRef, Vec<u8>) {
