@@ -348,7 +348,7 @@ impl DockState {
                 self.changed = true;
             }
             Some(Panel::Help { lines, scroll }) => {
-                let total = body(&lines.join("\n"), content_w, Style::default()).len();
+                let total = guide_lines(lines, content_w, Role::Assistant).len();
                 let max_scroll = total.saturating_sub(visible_rows);
                 let step_half = (visible_rows / 2).max(1);
                 let next = match action {
@@ -405,7 +405,7 @@ impl DockState {
 /// 一帧内的 Dock：只呈现并解释栈顶模块。
 pub(crate) struct Dock<'a> {
     top: Module<'a>,
-    frame_h: u16,
+    app: &'a App,
 }
 
 enum Module<'a> {
@@ -462,10 +462,7 @@ impl<'a> Dock<'a> {
                 })
             }
         };
-        Self {
-            top,
-            frame_h: app.term_height,
-        }
+        Self { top, app }
     }
 
     pub(crate) fn route(&self, action: crate::input::KeyAction) -> DockIntent {
@@ -484,7 +481,7 @@ impl<'a> Dock<'a> {
             Module::Panel(module) => module.rows(content_w),
             Module::Message(module) => module.rows(content_w),
         };
-        let above = self.frame_h.saturating_sub(1);
+        let above = self.app.term_height.saturating_sub(1);
         let left = above.saturating_sub(u16::try_from(transcript_rows).unwrap_or(u16::MAX));
         rows.saturating_add(2).min(left.max(above / 2))
     }
@@ -493,9 +490,14 @@ impl<'a> Dock<'a> {
         if area.is_empty() {
             return;
         }
-        // 极小区域先去空行，再去标题；即使没有正文空间也不越界。
-        let spacer = u16::from(area.height >= 3);
-        let title_h = u16::from(area.height >= 2);
+        // 补全尽量同时留出输入行和当前项。空间不足时先去空行，再去标题。
+        let min_rows = match &self.top {
+            Module::Input(module) if module.suggestions.is_some() => 2,
+            _ => 1,
+        };
+        let spare = area.height.saturating_sub(min_rows);
+        let spacer = u16::from(spare >= 2);
+        let title_h = u16::from(spare >= 1);
         let title_area = Rect::new(area.x, area.y.saturating_add(spacer), area.width, title_h);
         let content = Rect::new(
             area.x,
@@ -504,11 +506,24 @@ impl<'a> Dock<'a> {
             area.height.saturating_sub(spacer + title_h),
         );
         match &self.top {
-            Module::Input(module) => module.render(frame, title_area, content),
+            Module::Input(module) => module.render(
+                frame,
+                title_area,
+                content,
+                (self.app.activity(), self.app.spinner_frame),
+            ),
             Module::Panel(module) => module.render(frame, title_area, content),
             Module::Message(module) => module.render(frame, title_area, content),
         }
     }
+}
+
+/// 补全列表和选择面板都按实际分配到的行数滚动，返回窗口和选中项在窗口内的行号。
+fn choice_window<T>(items: &[T], cursor: usize, height: usize) -> (&[T], usize) {
+    let selected = cursor.min(height.saturating_sub(1));
+    let start = cursor.saturating_sub(selected);
+    let end = start.saturating_add(height).min(items.len());
+    (&items[start..end], selected)
 }
 
 impl InputModule<'_> {
@@ -524,45 +539,43 @@ impl InputModule<'_> {
 
     fn rows(&self, content_w: u16) -> u16 {
         let input_rows = input_visual(self.input, content_w).0.len().max(1);
-        let suggestion_rows = self.suggestions.as_ref().map_or(0, |s| s.rows.len());
+        let suggestion_rows = self.suggestions.as_ref().map_or(0, |s| s.height());
         u16::try_from(input_rows.saturating_add(suggestion_rows)).unwrap_or(u16::MAX)
     }
 
-    fn render(&self, frame: &mut Frame, title: Rect, area: Rect) {
+    fn render(&self, frame: &mut Frame, title: Rect, area: Rect, motion: (Activity, usize)) {
         let (visual, cursor_row, cursor_col) = input_visual(self.input, area.width);
         let total_h = usize::from(area.height);
-        let sugg_wanted = self.suggestions.as_ref().map_or(0, |s| s.rows.len());
-        let sugg_h = if total_h <= 1 {
-            0
-        } else {
-            sugg_wanted.min(total_h.saturating_sub(1))
-        };
+        let sugg_wanted = self.suggestions.as_ref().map_or(0, |s| s.height());
+        let sugg_h = sugg_wanted.min(total_h.saturating_sub(1));
         let height = total_h.saturating_sub(sugg_h);
         let scroll = cursor_row.saturating_sub(height.saturating_sub(1));
         let below = visual.len().saturating_sub(scroll + height);
         let mut right = Vec::new();
         if scroll > 0 {
-            right.push(format!("↑ {scroll} 行"));
+            right.push(Span::raw(format!("↑ {scroll} 行")));
         }
         if below > 0 {
-            right.push(format!("↓ {below} 行"));
+            right.push(Span::raw(format!("↓ {below} 行")));
         }
         if self.suggestions.is_some() {
             right.push("Tab 补全 · Esc 收起".into());
         }
         match self.blocked {
             Some(crate::app::SubmitBlock::Running) => {
-                right.push("本轮结束后才能提交 · Ctrl+C 取消".into());
+                right.push(Span::raw("本轮结束后才能提交 · Ctrl+C 取消").bold());
             }
             Some(crate::app::SubmitBlock::Configuring) => {
-                right.push("正在修改设置，稍后再提交".into());
+                right.push(Span::raw("正在修改设置，稍后再提交").bold());
             }
             None => {}
         }
         if self.quit_pending {
-            right.push(format!("还有 {} 条评论未发送，再次执行退出", self.comments));
+            right.push(
+                Span::raw(format!("还有 {} 条评论未发送，再次执行退出", self.comments)).bold(),
+            );
         } else if self.comments > 0 {
-            right.push(format!("{} 条评论待发送", self.comments));
+            right.push(Span::raw(format!("{} 条评论待发送", self.comments)));
         }
         let title_label = if self.slash_mode { "SLASH" } else { "USER" };
         frame.render_widget(
@@ -571,6 +584,7 @@ impl InputModule<'_> {
                 Role::User,
                 &right,
                 title.width as usize,
+                Some(motion),
             )),
             title,
         );
@@ -596,19 +610,18 @@ impl InputModule<'_> {
                 .map(|spec| display_width(spec.command))
                 .max()
                 .unwrap_or(0);
-            for row in sugg.rows.iter().take(sugg_h) {
-                let (primary_style, secondary_style) = if row.selected {
-                    (
-                        role_style(Role::User).add_modifier(ratatui::style::Modifier::BOLD),
-                        role_style(Role::Assistant),
-                    )
+            let (items, selected) = choice_window(&sugg.items, sugg.selected, sugg_h);
+            for (index, row) in items.iter().enumerate() {
+                let (primary_style, secondary_style) = if index == selected {
+                    (role_style(Role::User).bold(), role_style(Role::Assistant))
                 } else {
                     (role_style(Role::DimMeta), role_style(Role::DimMeta))
                 };
                 let pad = col_w.saturating_sub(display_width(row.command));
+                let arrow = if index == selected { " › " } else { "   " };
                 let spans = vec![
                     Span::styled(row.command, primary_style),
-                    Span::raw(format!("{}  ", " ".repeat(pad))),
+                    Span::styled(format!("{}{arrow}", " ".repeat(pad)), primary_style),
                     Span::styled(row.description, secondary_style),
                 ];
                 shown.push(clip_spans(spans, area.width));
@@ -650,7 +663,7 @@ impl PanelModule<'_> {
 
     fn rows(&self, content_w: u16) -> u16 {
         let rows = match self.panel {
-            Panel::Help { lines, .. } => body(&lines.join("\n"), content_w, Style::default()).len(),
+            Panel::Help { lines, .. } => guide_lines(lines, content_w, Role::Assistant).len(),
             Panel::Model(picker) | Panel::Effort(picker) => {
                 let matches = picker.matches();
                 let content_rows = if matches.is_empty() {
@@ -668,7 +681,7 @@ impl PanelModule<'_> {
 
     fn render(&self, frame: &mut Frame, title: Rect, area: Rect) {
         if let Panel::Help { lines, scroll } = self.panel {
-            let wrapped = body(&lines.join("\n"), area.width, role_style(Role::Assistant));
+            let wrapped = guide_lines(lines, area.width, Role::Assistant);
             let visible_h = usize::from(area.height);
             let max_scroll = wrapped.len().saturating_sub(visible_h);
             let clamped = (*scroll).min(max_scroll);
@@ -677,10 +690,10 @@ impl PanelModule<'_> {
                 .saturating_sub(clamped.saturating_add(visible_h));
             let mut right = Vec::new();
             if clamped > 0 {
-                right.push(format!("↑ {clamped} 行"));
+                right.push(Span::raw(format!("↑ {clamped} 行")));
             }
             if below > 0 {
-                right.push(format!("↓ {below} 行"));
+                right.push(Span::raw(format!("↓ {below} 行")));
             }
             right.push("Esc 关闭".into());
             frame.render_widget(
@@ -689,6 +702,7 @@ impl PanelModule<'_> {
                     Role::Assistant,
                     &right,
                     title.width as usize,
+                    None,
                 )),
                 title,
             );
@@ -710,18 +724,19 @@ impl PanelModule<'_> {
                 Role::Assistant,
                 &["Enter 选定 · Esc 取消".into()],
                 title.width as usize,
+                None,
             )),
             title,
         );
         let picker = self.panel.picker().expect("选择面板");
         let matches = picker.matches();
         let height = usize::from(area.height.saturating_sub(1));
-        let start = picker.cursor.saturating_sub(height.saturating_sub(1));
+        let (visible, selected) = choice_window(&matches, picker.cursor, height);
         let mut shown = vec![clip_spans(
-            vec![Span::styled(
-                format!("过滤：{}", picker.filter),
-                role_style(Role::Assistant),
-            )],
+            vec![
+                Span::styled("过滤：", role_style(Role::Assistant)),
+                Span::styled(picker.filter.clone(), role_style(Role::Assistant).bold()),
+            ],
             area.width,
         )];
         if matches.is_empty() {
@@ -731,22 +746,23 @@ impl PanelModule<'_> {
                     .take(height),
             );
         } else {
-            for &index in matches.iter().skip(start).take(height) {
+            for (row, &index) in visible.iter().enumerate() {
                 let item = &picker.items[index];
                 let label = item.label();
-                let mut spans = vec![Span::styled(label.clone(), role_style(Role::Assistant))];
-                if picker.current.as_ref() == Some(&label) {
+                let current = picker.current.as_ref() == Some(&label);
+                let mut style = role_style(Role::Assistant);
+                if row == selected {
+                    style = style.bold().underlined();
+                }
+                let mut spans = vec![Span::styled(label, style)];
+                if current {
                     spans.push(Span::styled(" · 当前", role_style(Role::DimMeta)));
                 }
                 shown.push(clip_spans(spans, area.width));
             }
         }
         frame.render_widget(Paragraph::new(shown), area);
-        let row = if matches.is_empty() {
-            0
-        } else {
-            picker.cursor.saturating_sub(start).saturating_add(1)
-        };
+        let row = if visible.is_empty() { 0 } else { selected + 1 };
         if area.width > 0 && row < usize::from(area.height) {
             frame.set_cursor_position((area.x, area.y.saturating_add(row as u16)));
         }
@@ -799,8 +815,9 @@ impl MessageModule<'_> {
             Paragraph::new(title_line(
                 label,
                 title_role,
-                &["Esc 关闭".into()],
+                &[Span::raw("Esc 关闭").bold()],
                 title.width as usize,
+                None,
             )),
             title,
         );

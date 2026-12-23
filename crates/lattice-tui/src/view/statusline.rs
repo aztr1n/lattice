@@ -3,6 +3,23 @@
 
 use super::*;
 
+impl CopyNotice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Confirmed(CopyKind::CodeBlock) => "已复制代码块",
+            Self::Confirmed(CopyKind::Reply) => "已复制回复",
+            Self::Sent => "已通过 OSC 52 发送复制",
+        }
+    }
+
+    fn compact(self) -> [&'static str; 2] {
+        match self {
+            Self::Confirmed(_) => ["✓ 已复制", "✓"],
+            Self::Sent => ["↗ OSC 52", "↗"],
+        }
+    }
+}
+
 pub(super) fn render(frame: &mut Frame, app: &App, browse: Option<&str>, area: Rect) {
     frame.render_widget(
         Paragraph::new(line(app, browse, usize::from(area.width))).style(status_surface_style()),
@@ -11,15 +28,14 @@ pub(super) fn render(frame: &mut Frame, app: &App, browse: Option<&str>, area: R
 }
 
 /// 翻看提示、复制回执提示与浏览时的操作提示合为一个字段。
-fn browse_field(app: &App, below: usize, browse: Option<&str>) -> Option<String> {
+fn browse_field(app: &App, hint: Option<&str>) -> Option<String> {
     let mut parts = Vec::new();
+    let below = app.viewport.hidden_below();
     if !app.viewport.following() && below > 0 {
         parts.push(format!("↓ {below} 行"));
     }
-    if let Some(copied) = copy_notice_text(app) {
-        parts.push(copied.to_owned());
-    } else if let Some(browse) = browse {
-        parts.push(browse.to_owned());
+    if let Some(hint) = hint {
+        parts.push(hint.to_owned());
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
@@ -30,7 +46,10 @@ pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'stati
     if width < 2 {
         return Line::from(Span::styled(" ".repeat(width), dim));
     }
-    let below = app.viewport.hidden_below();
+    let copied = app
+        .copy_notice
+        .and_then(|(notice, then)| (then.elapsed() <= CTRL_C_WINDOW).then_some(notice));
+    let activity = app.activity();
     let session = session_field(app.session_id);
     let head = app.current_head();
     let effort = head.effort.map(|effort| effort.to_string());
@@ -42,7 +61,7 @@ pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'stati
         effort.as_deref(),
     ];
     let mut right = [
-        browse_field(app, below, browse),
+        browse_field(app, copied.map(CopyNotice::label).or(browse)),
         ctrl_c_visible(app).then(|| CTRL_C_HINT.into()),
         (app.drafts.is_editing() || (matches!(app.focus, Focus::Dock) && app.dock.shows_input()))
             .then(|| {
@@ -55,7 +74,7 @@ pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'stati
             }),
         app.turn_usage.as_ref().and_then(format_turn),
         app.context_tokens.map(format_context),
-        Some(activity_text(app)),
+        Some(activity_text(app, activity)),
     ];
     let room = width.saturating_sub(2);
     // 先省略两个按键提示，再从最宽的字段开始省略；只剩一个字段时交给下方裁剪。
@@ -87,10 +106,36 @@ pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'stati
             Slot::Right(index) => right[index] = None,
         }
     }
-    let left = left.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    // 翻看字段已被省略时，只用余下的空位提示复制结果，不再挤掉其他字段。
+    if right[0].is_none()
+        && let Some(notice) = copied
+    {
+        for label in notice.compact() {
+            right[0] = Some(label.into());
+            if fits(&left, &right, room) {
+                break;
+            }
+            right[0] = None;
+        }
+    }
+    let left_w = joined_width(left.iter().copied().flatten());
     let right_w = joined_width(right.iter().filter_map(|s| s.as_deref()));
-    let gap = room.saturating_sub(display_width(&left) + right_w);
-    let mut spans = vec![Span::styled(left, dim), Span::styled(" ".repeat(gap), dim)];
+    let gap = room.saturating_sub(left_w + right_w);
+    let mut spans = Vec::new();
+    for (index, field) in left.into_iter().enumerate() {
+        let Some(text) = field else { continue };
+        if !spans.is_empty() {
+            spans.push(Span::styled(" · ", dim));
+        }
+        // 让当前 agent 和模型在会话号、提供商和档位之间容易辨认。
+        let style = if matches!(index, 1 | 2) {
+            dim.bold()
+        } else {
+            dim
+        };
+        spans.push(Span::styled(text, style));
+    }
+    spans.push(Span::styled(" ".repeat(gap), dim));
     let mut first = true;
     for (index, field) in right.into_iter().enumerate() {
         let Some(text) = field else {
@@ -100,11 +145,13 @@ pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'stati
             spans.push(Span::styled(" · ", dim));
         }
         first = false;
-        if index == 5 {
-            spans.push(Span::styled(text, activity_style(app.activity())));
-        } else {
-            spans.push(Span::styled(text, dim));
-        }
+        let style = match index {
+            0 if copied.is_some() => dim.bold().underlined(),
+            1 => dim.bold(),
+            5 => activity_style(activity),
+            _ => dim,
+        };
+        spans.push(Span::styled(text, style));
     }
     let mut out = vec![Span::styled(" ", dim)];
     let mut remaining = room;
@@ -463,6 +510,38 @@ mod tests {
             ),
         ]);
         assert_eq!(format_turn(&cache_overflow).as_deref(), Some("↑2 $0.04"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clipped_copy_feedback_distinguishes_sent_from_confirmed_and_expires() {
+        use crate::clipboard::CopyOutcome;
+        let mut app = super::super::tests::test_app();
+        app.apply_view(lattice_local::LocalUpdate::Head(test_head(
+            "tui-mock",
+            Some("tui-mock"),
+            Some("local"),
+            None,
+        )));
+        app.context_tokens = Some(2);
+        app.turn_usage = Some(summary([(json!({"input":2,"output":2}), Partial, None)]));
+        let now = tokio::time::Instant::now();
+        let sequence = crate::clipboard::encode_osc52("回复").unwrap();
+        app.apply_copy_result(CopyKind::Reply, &Ok(CopyOutcome::Osc52(sequence)), now);
+        let sent = line(&app, None, 86).to_string();
+        assert!(
+            sent.contains("↗ OSC 52") && !sent.contains("已复制"),
+            "{sent}"
+        );
+        assert!(sent.contains("↑2 ↓2 $? · 上下文 2 · 已就绪"), "{sent}");
+        assert_eq!(sent.width(), 86);
+        app.apply_copy_result(CopyKind::Reply, &Ok(CopyOutcome::SystemClipboard), now);
+        let confirmed = line(&app, None, 80).to_string();
+        assert!(
+            confirmed.contains('✓') && !confirmed.contains("OSC"),
+            "{confirmed}"
+        );
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        assert!(!line(&app, None, 80).to_string().contains('✓'));
     }
 
     #[tokio::test(start_paused = true)]

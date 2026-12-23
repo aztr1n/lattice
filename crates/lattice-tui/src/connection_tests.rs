@@ -1920,6 +1920,76 @@ async fn spinner_ticks_throttled_while_running_and_stops_when_idle_or_offline() 
     assert!(!app.tick_spinner(running_start + std::time::Duration::from_secs(2)));
 }
 
+#[tokio::test(start_paused = true)]
+async fn disconnected_turn_keeps_the_dock_still_after_dismissing_the_warning() {
+    let mut app = test_app(true);
+    let t = turn(1);
+    open_view(
+        &mut app,
+        head(2, Some(t), true),
+        vec![user(1, t, 1, "prompt"), step(2, t, 0).sent().entry()],
+    );
+    app.apply_view(LocalUpdate::Connection {
+        status: ConnectionStatus::Eof,
+    });
+    app.apply_action(KeyAction::Clear);
+    assert!(app.dock.shows_input());
+    let later = Instant::now() + Duration::from_secs(3);
+    assert!(!app.tick_elapsed(later), "离线后隐藏的计时不应再请求重绘");
+    assert!(!app.tick_spinner(later));
+}
+
+#[tokio::test(start_paused = true)]
+async fn running_dock_moves_only_the_rule_and_stops_when_the_turn_ends() {
+    let mut app = test_app(true);
+    let t = turn(1);
+    open_view(
+        &mut app,
+        head(2, Some(t), true),
+        vec![user(1, t, 1, "prompt"), step(2, t, 0).sent().entry()],
+    );
+    app.input.set_text("下一条");
+    assert!(app.apply_action(KeyAction::Submit).is_none());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(72, 12)).unwrap();
+    let mut draw = |app: &mut App| {
+        terminal
+            .draw(|frame| crate::view::draw(frame, app))
+            .unwrap();
+        let screen = buffer_text(terminal.backend().buffer());
+        let title = screen
+            .lines()
+            .rfind(|row| row.starts_with("── USER "))
+            .unwrap();
+        (title.to_owned(), terminal.get_cursor_position().unwrap())
+    };
+    let (first, cursor) = draw(&mut app);
+    let start = Instant::now();
+    assert!(app.tick_spinner(start + Duration::from_millis(120)));
+    let (next, moved) = draw(&mut app);
+    assert!(
+        next.matches('━').count() > first.matches('━').count(),
+        "等待时短线应逐渐展开"
+    );
+    assert_eq!(cursor, moved);
+    for title in [first, next] {
+        assert!(
+            title.ends_with(" 本轮结束后才能提交 · Ctrl+C 取消 ──"),
+            "{title}"
+        );
+        assert_eq!(unicode_width::UnicodeWidthStr::width(title.as_str()), 72);
+    }
+    app.apply_view(text(2, 0, 0, &[("答", false)]));
+    let generating = draw(&mut app).0;
+    assert!(app.tick_spinner(start + Duration::from_millis(240)));
+    let advanced = draw(&mut app).0;
+    assert!(advanced.find('╼').unwrap() > generating.find('╼').unwrap());
+    app.apply_view(entry_update(
+        step(2, t, 0).sent().text("答").finished().entry(),
+    ));
+    app.refresh_submit_block();
+    assert_eq!(draw(&mut app).0, format!("── USER {}", "─".repeat(64)));
+}
+
 /// 工具行在工具名后写截断的单行参数 JSON；成功行没有 `▸`，运行中带动态指示与“运行中”。
 #[tokio::test(start_paused = true)]
 async fn tool_lines_show_arguments_and_dynamic_running() {

@@ -62,15 +62,15 @@ pub(crate) enum AcceptOutcome {
     Completed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SuggestionRow {
-    pub(crate) command: &'static str,
-    pub(crate) description: &'static str,
-    pub(crate) selected: bool,
+pub(crate) struct SuggestionView {
+    pub(crate) items: Vec<&'static SlashSpec>,
+    pub(crate) selected: usize,
 }
 
-pub(crate) struct SuggestionView {
-    pub(crate) rows: Vec<SuggestionRow>,
+impl SuggestionView {
+    pub(crate) fn height(&self) -> usize {
+        self.items.len().min(MAX_VISIBLE_SUGGESTIONS)
+    }
 }
 
 #[derive(Default)]
@@ -114,22 +114,8 @@ impl CompletionState {
         if items.is_empty() {
             return None;
         }
-        let total = items.len();
-        let selected = self.cursor.min(total - 1);
-        let window = MAX_VISIBLE_SUGGESTIONS.min(total);
-        let start = selected.saturating_sub(window.saturating_sub(1));
-        let rows = items
-            .into_iter()
-            .enumerate()
-            .skip(start)
-            .take(window)
-            .map(|(idx, spec)| SuggestionRow {
-                command: spec.command,
-                description: spec.description,
-                selected: idx == selected,
-            })
-            .collect();
-        Some(SuggestionView { rows })
+        let selected = self.cursor.min(items.len() - 1);
+        Some(SuggestionView { items, selected })
     }
 
     #[cfg(test)]

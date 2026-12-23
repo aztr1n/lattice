@@ -242,7 +242,7 @@ pub(crate) struct App {
     pub(crate) older_request: Option<OlderRequest>,
     clipboard_request: bool,
     pub(crate) copy_request: Option<crate::view::CopySelection>,
-    pub(crate) copy_notice: Option<(&'static str, Instant)>,
+    pub(crate) copy_notice: Option<(crate::view::CopyNotice, Instant)>,
     pub(crate) editor_request: Option<crate::editor::PreparedEdit>,
     staging: Option<Staging>,
     cancelling: bool,
@@ -1373,8 +1373,11 @@ impl App {
         }
     }
 
-    /// 应用循环每帧调用：显示的秒数变化时返回 true，以便重绘；空闲时不触发重绘。
+    /// 只为可见的秒数变化重绘。离线期间保留起点，重连后按实际经过的时间刷新。
     pub(crate) fn tick_elapsed(&mut self, now: Instant) -> bool {
+        if !self.connected {
+            return false;
+        }
         let secs = self
             .running_since
             .map(|since| now.saturating_duration_since(since).as_secs());
@@ -1608,7 +1611,13 @@ impl App {
         now: Instant,
     ) {
         match result {
-            Ok(outcome) => self.copy_notice = Some((kind.success_label(outcome), now)),
+            Ok(outcome) => {
+                let notice = match outcome {
+                    CopyOutcome::SystemClipboard => crate::view::CopyNotice::Confirmed(kind),
+                    CopyOutcome::Osc52(_) => crate::view::CopyNotice::Sent,
+                };
+                self.copy_notice = Some((notice, now));
+            }
             Err(error) => self.push_status(clipboard_copy_failed_status(error)),
         }
     }

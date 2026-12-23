@@ -3,7 +3,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -276,16 +276,10 @@ pub(crate) enum CopyKind {
     Reply,
 }
 
-impl CopyKind {
-    pub(crate) fn success_label(self, outcome: &crate::clipboard::CopyOutcome) -> &'static str {
-        match outcome {
-            crate::clipboard::CopyOutcome::Osc52(_) => "已通过 OSC 52 发送复制",
-            crate::clipboard::CopyOutcome::SystemClipboard => match self {
-                Self::CodeBlock => "已复制代码块",
-                Self::Reply => "已复制回复",
-            },
-        }
-    }
+#[derive(Clone, Copy)]
+pub(crate) enum CopyNotice {
+    Confirmed(CopyKind),
+    Sent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -423,9 +417,7 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
     // 已经过的各轮首步节点与 agent，供被别的 USER/CONTEXT 块隔开的步骤重画标题线。
     let mut turns = std::collections::HashMap::new();
     if let Some((id, banner)) = &app.banner {
-        for text in banner {
-            lines.extend(body(text, content_w, role_style(Role::DimMeta)));
-        }
+        lines.extend(guide_lines(banner, content_w, Role::DimMeta));
         owners.extend((0..lines.len()).map(|row| BlockPosition { id: *id, row }));
         code_blocks.resize(lines.len(), None);
     }
@@ -671,11 +663,11 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
                     );
                 }
                 prev_detail_multiline = false;
-                lines.extend(body(
-                    &status_text(status),
-                    content_w,
-                    role_style(status_role(status, in_segment)),
-                ));
+                let mut style = role_style(status_role(status, in_segment));
+                if in_segment {
+                    style = style.bold();
+                }
+                lines.extend(body(&status_text(status), content_w, style));
             }
         }
         owners.extend((start..lines.len()).map(|row| BlockPosition {
@@ -688,7 +680,7 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
     if let Some(wait_text) = app.submission_wait_text() {
         separate(&mut lines);
         let text = format!("{spin} {wait_text}");
-        lines.extend(body(&text, content_w, role_style(Role::DimMeta)));
+        lines.extend(body(&text, content_w, role_style(Role::DimMeta).bold()));
         owners.extend((wait_start..lines.len()).map(|row| BlockPosition {
             id: crate::blocks::BlockId::SubmissionWait,
             row: row.saturating_sub(wait_start),
@@ -732,11 +724,14 @@ fn transcript_title(
 ) -> usize {
     separate(lines);
     let title_row = lines.len();
-    let right = node
-        .map(|id| format!("@{}", id.0))
-        .into_iter()
-        .collect::<Vec<_>>();
-    lines.push(title_line(title, role, &right, usize::from(content_w)));
+    let right = node.map(|id| Span::raw(format!("@{}", id.0)));
+    lines.push(title_line(
+        title,
+        role,
+        right.as_slice(),
+        usize::from(content_w),
+        None,
+    ));
     title_row
 }
 
@@ -799,6 +794,28 @@ fn body(text: &str, content_w: u16, style: Style) -> Vec<Line<'static>> {
         )],
         usize::from(content_w),
     )
+}
+
+/// 横幅与帮助共用两列排版。键位内部也有空格，说明列前至少留了两个空格。
+fn guide_lines(rows: &[String], width: u16, role: Role) -> Vec<Line<'static>> {
+    let style = role_style(role);
+    let mut lines = Vec::new();
+    for row in rows {
+        let text = row.trim_start();
+        let Some((key, _)) = text.split_once("  ") else {
+            lines.extend(body(row, width, style.bold()));
+            continue;
+        };
+        let end = row.len() - text.len() + key.len();
+        lines.extend(wrapping::wrap(
+            vec![
+                Span::styled(row[..end].to_owned(), style.bold()),
+                Span::styled(row[end..].to_owned(), style),
+            ],
+            usize::from(width),
+        ));
+    }
+    lines
 }
 
 /// 失败行以展开指示 `▾` 开头，占前两列；续行与错误详情对齐到指示之后。
@@ -876,7 +893,7 @@ fn reasoning_lines(
     };
     let mut out = vec![Line::from(Span::styled(
         truncate_display(&header, width),
-        dim,
+        if live { dim.bold() } else { dim },
     ))];
     let body_w = width.saturating_sub(4);
     if body_w == 0 {
@@ -1279,24 +1296,18 @@ fn tool_heading_lines(
     } else {
         format!("{preview_sep}{}…", truncate_display(preview, room - 1))
     };
-    let summary = format!("{title}{shown_preview}{suffix}");
-    let mut lines = match (disclosed, marker) {
-        (true, Some((symbol, role))) => tool_heading(
-            vec![
-                Span::styled(symbol, role_style(role)),
-                Span::styled(format!(" {summary}"), dim),
-            ],
-            content_w,
-        ),
-        (true, None) => tool_heading(vec![Span::styled(summary, dim)], content_w),
-        (false, Some((symbol, role))) => wrapping::wrap(
-            vec![
-                Span::styled(symbol, role_style(role)),
-                Span::styled(format!(" {summary}"), dim),
-            ],
-            usize::from(content_w),
-        ),
-        (false, None) => body(&summary, content_w, dim),
+    let mut heading = Vec::new();
+    if let Some((symbol, role)) = marker {
+        heading.push(Span::styled(symbol, role_style(role).bold()));
+        heading.push(Span::styled(" ", dim));
+    }
+    heading.push(Span::styled(title.to_owned(), dim.bold()));
+    heading.push(Span::styled(shown_preview, dim));
+    heading.push(Span::styled(suffix, dim));
+    let mut lines = if disclosed {
+        tool_heading(heading, content_w)
+    } else {
+        wrapping::wrap(heading, usize::from(content_w))
     };
     if let ToolState::Failed {
         error: Some(error), ..
@@ -1504,18 +1515,18 @@ fn draw_transcript(
 }
 
 fn joined_width<'a>(parts: impl Iterator<Item = &'a str>) -> usize {
-    let parts = parts.collect::<Vec<_>>();
-    parts
-        .iter()
-        .fold(0usize, |width, part| {
-            width.saturating_add(display_width(part))
-        })
-        .saturating_add(parts.len().saturating_sub(1).saturating_mul(3))
+    let mut width = 0usize;
+    for (index, part) in parts.enumerate() {
+        if index > 0 {
+            width = width.saturating_add(3);
+        }
+        width = width.saturating_add(display_width(part));
+    }
+    width
 }
 
 /// statusline 的运行状态字段：三字状态，运行中的状态带节流动态指示与已运行秒数。
-fn activity_text(app: &App) -> String {
-    let activity = app.activity();
+fn activity_text(app: &App, activity: Activity) -> String {
     let label = match activity {
         Activity::Ready => "已就绪",
         Activity::Waiting => "等待中",
@@ -1545,7 +1556,12 @@ fn activity_style(activity: Activity) -> Style {
         Activity::Cancelling => palette.status_cancel,
         Activity::Ready | Activity::Offline => palette.status_fg,
     };
-    Style::default().fg(color)
+    let style = Style::default().fg(color);
+    if activity == Activity::Ready {
+        style
+    } else {
+        style.bold()
+    }
 }
 
 fn ctrl_c_visible(app: &App) -> bool {
@@ -1553,51 +1569,81 @@ fn ctrl_c_visible(app: &App) -> bool {
         .is_some_and(|then| then.elapsed() <= CTRL_C_WINDOW)
 }
 
-fn copy_notice_text(app: &App) -> Option<&'static str> {
-    app.copy_notice
-        .and_then(|(label, then)| (then.elapsed() <= CTRL_C_WINDOW).then_some(label))
-}
-
 fn display_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-/// 标题线从行首画到 `width`。
-pub(crate) fn title_line(title: &str, role: Role, right: &[String], width: usize) -> Line<'static> {
+/// 输入区复用运行指示的节拍。短线两端各留两格，终端再宽也只移动标题旁的一小段。
+fn title_rule(width: usize, motion: Option<(Activity, usize)>) -> String {
+    let cycle = SPINNER_FRAMES.len();
+    // 最长时有一格中心、两侧共一个周期的粗线，另加过渡符和留白。
+    let needed = 1 + cycle + 2 + 4;
+    let Some((activity, frame)) = motion.filter(|_| width >= needed) else {
+        return "─".repeat(width);
+    };
+    let step = frame % cycle;
+    let (offset, length) = match activity {
+        Activity::Ready | Activity::Offline => return "─".repeat(width),
+        Activity::Waiting | Activity::Thinking => {
+            let radius = step.min(cycle - step);
+            (cycle / 2 - radius, 1 + radius * 2)
+        }
+        Activity::Generating | Activity::Calling => (step, 2),
+        Activity::Retrying | Activity::Cancelling => (cycle - 1 - step, 2),
+    };
+    let left = 2 + offset;
+    let right = width.saturating_sub(left + length + 2);
+    format!(
+        "{}╼{}╾{}",
+        "─".repeat(left),
+        "━".repeat(length),
+        "─".repeat(right)
+    )
+}
+
+/// 标题线从行首画到 `width`。先给文字分配宽度，动效只占用剩余的横线。
+fn title_line(
+    title: &str,
+    role: Role,
+    right: &[Span<'static>],
+    width: usize,
+    motion: Option<(Activity, usize)>,
+) -> Line<'static> {
     let dim = role_style(Role::DimMeta);
     if width < 5 {
         return Line::from(Span::styled("─".repeat(width), dim));
     }
     let mut right = right;
-    while !right.is_empty()
-        && 9usize
-            .saturating_add(display_width(title))
-            .saturating_add(joined_width(right.iter().map(String::as_str)))
-            > width
-    {
-        right = &right[1..];
+    let mut right_w = joined_width(right.iter().map(|s| s.content.as_ref()));
+    let minimum = 9usize.saturating_add(display_width(title));
+    while let Some((first, rest)) = right.split_first() {
+        if minimum.saturating_add(right_w) <= width {
+            break;
+        }
+        right_w = right_w.saturating_sub(first.width() + 3);
+        right = rest;
     }
     let title = truncate_display(title, width.saturating_sub(5));
-    let mut spans = vec![
-        Span::styled("── ", dim),
-        Span::styled(
-            title.clone(),
-            role_style(role).add_modifier(ratatui::style::Modifier::BOLD),
-        ),
-        Span::styled(" ", dim),
-    ];
     let remaining = width.saturating_sub(4usize.saturating_add(display_width(&title)));
-    if right.is_empty() {
-        spans.push(Span::styled("─".repeat(remaining), dim));
+    let rule_w = if right.is_empty() {
+        remaining
     } else {
-        let right = right.join(" · ");
-        spans.push(Span::styled(
-            "─".repeat(remaining.saturating_sub(display_width(&right).saturating_add(4))),
-            dim,
-        ));
-        spans.push(Span::styled(format!(" {right} ──"), dim));
+        remaining.saturating_sub(right_w + 4)
+    };
+    let mut spans = vec![
+        Span::raw("── "),
+        Span::styled(title, role_style(role).bold()),
+        Span::raw(" "),
+        Span::raw(title_rule(rule_w, motion)),
+    ];
+    if !right.is_empty() {
+        for (i, field) in right.iter().enumerate() {
+            spans.push(Span::raw(if i == 0 { " " } else { " · " }));
+            spans.push(field.clone());
+        }
+        spans.push(Span::raw(" ──"));
     }
-    Line::from(spans)
+    Line::from(spans).style(dim)
 }
 
 fn truncate_display(text: &str, width: usize) -> String {
@@ -1891,6 +1937,30 @@ mod tests {
             &["前缀 [IMAGE 1 · png · 2".to_owned(), "KiB]".to_owned()],
             "普通空格的分词断行规则应保持不变：{lines:#?}"
         );
+    }
+
+    #[test]
+    fn short_dock_keeps_the_command_that_tab_will_insert_in_view() -> anyhow::Result<()> {
+        use crate::input::KeyAction;
+        let mut app = test_app();
+        app.show_banner();
+        app.apply_action(KeyAction::Insert('/'));
+        for _ in 0..3 {
+            app.apply_action(KeyAction::Down);
+        }
+        for height in [10, 8, 6] {
+            let mut terminal = Terminal::new(TestBackend::new(48, height))?;
+            terminal.draw(|frame| draw(frame, &mut app))?;
+            let input_y = terminal.get_cursor_position()?.y;
+            let buffer = terminal.backend().buffer();
+            let row = input_y + 1;
+            let selected: String = (0..10).map(|x| buffer[(x, row)].symbol()).collect();
+            assert_eq!(selected, "/reconnect", "只够一条候选时应显示当前选择");
+            assert_eq!(buffer[(0, row)].fg, crate::theme::palette().user);
+        }
+        app.apply_action(KeyAction::Complete);
+        assert_eq!(app.input.text(), "/reconnect");
+        Ok(())
     }
 
     #[test]
