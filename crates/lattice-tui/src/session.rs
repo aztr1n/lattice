@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::TuiOptions;
-use crate::app::{Block, Subcall, ToolState};
+use crate::app::{Block, Subcall, ToolOutput, ToolState};
 use crate::blocks::BlockList;
 use crate::connection::closing_status;
 use std::collections::HashMap;
@@ -107,13 +107,14 @@ pub(crate) async fn open_or_create(
     })
 }
 
-/// 生成中的文字：所属尝试与已收到的字节数，以及其中的正文。reasoning 不显示，只计入字节数，
+/// 生成中的文字：所属尝试与已收到的字节数，以及其中的正文与推理内容。
 /// 后台按两类文字合计的字节数续发。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Generating {
     pub(crate) attempt: u32,
     pub(crate) received: usize,
     pub(crate) text: String,
+    pub(crate) reasoning: String,
 }
 
 /// 条目显示生成中的文字所属的尝试已 Ended：完成时由条目中的回复取代，停止时由条目中的部分正文接替。
@@ -174,10 +175,24 @@ pub(crate) fn entry_blocks(
                     &step.slots,
                     ended,
                 );
-            } else if let Some(live) = generating
-                .filter(|live| !ended && !live.text.is_empty() && !superseded(entry, live))
-            {
-                append_assistant_text(&mut blocks, live.text.clone());
+            } else if let Some(live) = generating.filter(|live| {
+                !ended
+                    && !superseded(entry, live)
+                    && (!live.text.is_empty() || !live.reasoning.trim().is_empty())
+            }) {
+                if !live.reasoning.trim().is_empty() {
+                    blocks.push(Block::Reasoning {
+                        text: live.reasoning.clone(),
+                        live: live.text.is_empty(),
+                    });
+                }
+                if !live.text.is_empty() {
+                    append_assistant_text(&mut blocks, live.text.clone());
+                } else if let Some(text) = last_partial_text(step) {
+                    // 重试期间已收到新推理文字但尚未收到新正文时，保留上一次尝试的 partial_text。
+                    append_assistant_text(&mut blocks, text.to_owned());
+                    incomplete = true;
+                }
             } else if let Some(text) = last_partial_text(step) {
                 // 重试收到首段正文前保留上一份正文，重连与翻页也从同一条目选取。
                 append_assistant_text(&mut blocks, text.to_owned());
@@ -216,11 +231,11 @@ fn append_history_step(
     slots: &[SlotDetail],
     ended: bool,
 ) {
-    // 与 append_assistant_text 的相邻拼接规则一致；reasoning 不分块，工具调用分块。
+    // 与 append_assistant_text 的相邻拼接规则一致；非空推理块与工具调用均会隔开相邻正文块。
     let mut groups: Vec<(usize, usize)> = Vec::new();
     let mut adjacent = false;
     for (index, part) in content.assistant.parts.iter().enumerate() {
-        match part.semantic {
+        match &part.semantic {
             MessageSemantic::Text { .. } => {
                 if adjacent {
                     if let Some((_, count)) = groups.last_mut() {
@@ -231,8 +246,9 @@ fn append_history_step(
                 }
                 adjacent = true;
             }
-            MessageSemantic::ToolCall { .. } | MessageSemantic::Image { .. } => adjacent = false,
+            MessageSemantic::Reasoning { text } if !text.trim().is_empty() => adjacent = false,
             MessageSemantic::Reasoning { .. } => {}
+            MessageSemantic::ToolCall { .. } | MessageSemantic::Image { .. } => adjacent = false,
         }
     }
     let start = blocks.len();
@@ -267,17 +283,21 @@ fn append_step(blocks: &mut BlockList, content: StepContent, slots: &[SlotDetail
     for part in content.assistant.parts {
         match part.semantic {
             MessageSemantic::Text { text } => append_assistant_text(blocks, text),
+            MessageSemantic::Reasoning { text } => append_reasoning(blocks, text),
             MessageSemantic::ToolCall { call } => {
                 tools.insert(call.invocation_id, blocks.len());
+                let arguments = call.arguments.to_string();
                 blocks.push(Block::Tool {
                     id: call.invocation_id.to_string(),
                     name: call.name,
-                    arguments: call.arguments.to_string(),
+                    arguments,
+                    arguments_value: Some(call.arguments),
                     state: ToolState::Unknown,
+                    output: None,
                     subcalls: vec![],
                 });
             }
-            MessageSemantic::Reasoning { .. } | MessageSemantic::Image { .. } => {}
+            MessageSemantic::Image { .. } => {}
         }
     }
     let slots: HashMap<_, _> = slots
@@ -291,30 +311,39 @@ fn append_step(blocks: &mut BlockList, content: StepContent, slots: &[SlotDetail
             .flat_map(|slot| &slot.subcalls)
             .map(|record| subcall(record, ended))
             .collect();
-        let state = if !ended
+        let (state, output) = if !ended
             && slot.is_some_and(|slot| !matches!(slot.progress, SlotState::Terminal { .. }))
         {
-            ToolState::Running
+            (ToolState::Running, None)
         } else {
             match &result.payload {
-                ResultPayload::Succeeded(SuccessContent::Json { byte_length, .. }) => {
+                ResultPayload::Succeeded(SuccessContent::Json {
+                    value, byte_length, ..
+                }) => (
                     ToolState::Ok {
                         output_len: *byte_length as usize,
-                    }
-                }
-                ResultPayload::Succeeded(SuccessContent::OutputTooLarge { .. }) => {
+                    },
+                    Some(ToolOutput::Json(value.clone())),
+                ),
+                ResultPayload::Succeeded(SuccessContent::OutputTooLarge {
+                    byte_length, ..
+                }) => (
                     ToolState::Unavailable {
                         outcome: "succeeded".into(),
-                    }
-                }
-                ResultPayload::Cancelled => ToolState::Cancelled,
-                ResultPayload::Deadline => ToolState::Deadline,
-                ResultPayload::Failed(error) => failed(&error.message),
-                other => failed(other.outcome().as_str()),
+                    },
+                    Some(ToolOutput::OutputTooLarge {
+                        byte_length: *byte_length,
+                    }),
+                ),
+                ResultPayload::Cancelled => (ToolState::Cancelled, None),
+                ResultPayload::Deadline => (ToolState::Deadline, None),
+                ResultPayload::Failed(error) => (failed(&error.message), None),
+                other => (failed(other.outcome().as_str()), None),
             }
         };
         if let Some(Block::Tool {
             state: previous,
+            output: previous_output,
             subcalls: previous_subcalls,
             ..
         }) = tools
@@ -322,13 +351,16 @@ fn append_step(blocks: &mut BlockList, content: StepContent, slots: &[SlotDetail
             .map(|&index| &mut blocks.entries[index].block)
         {
             *previous = state;
+            *previous_output = output;
             *previous_subcalls = subcalls;
         } else {
             blocks.push(Block::Tool {
                 id: result.invocation_id.to_string(),
                 name: result.name,
                 arguments: String::new(),
+                arguments_value: None,
                 state,
+                output,
                 subcalls,
             });
         }
@@ -378,6 +410,7 @@ fn subcall(record: &SubcallRecord, ended: bool) -> Subcall {
     Subcall {
         name: record.call_name(),
         arguments: record.arguments_preview.clone(),
+        arguments_bytes: record.arguments_bytes,
         state,
         changes,
         incomplete,
@@ -462,7 +495,26 @@ fn append_user_message(
     blocks.push(Block::User(out));
 }
 
-/// 隐藏 reasoning 不应在生成中的文字由回复取代时引入原来没有的换行。
+/// 相邻的非空推理片段合并为单个思考块。
+fn append_reasoning(blocks: &mut BlockList, text: String) {
+    if text.trim().is_empty() {
+        return;
+    }
+    match blocks.entries.last_mut().map(|entry| &mut entry.block) {
+        Some(Block::Reasoning {
+            text: previous,
+            live: false,
+        }) => {
+            if !previous.ends_with('\n') {
+                previous.push('\n');
+            }
+            previous.push_str(&text);
+        }
+        _ => blocks.push(Block::Reasoning { text, live: false }),
+    }
+}
+
+/// 忽略空白推理片段，避免在生成中的文字由回复取代时引入原来没有的换行。
 fn append_assistant_text(blocks: &mut BlockList, text: String) {
     match blocks.entries.last_mut().map(|entry| &mut entry.block) {
         Some(Block::Assistant(previous)) => previous.push_str(&text),

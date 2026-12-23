@@ -26,7 +26,7 @@ enum Slot {
     Kind(u8, usize),
 }
 
-fn slot_of(block: &Block, counts: &mut [usize; 4]) -> Slot {
+fn slot_of(block: &Block, counts: &mut [usize; 5]) -> Slot {
     let kind = match block {
         Block::Status(Status {
             closing: Some((turn, _)),
@@ -38,6 +38,8 @@ fn slot_of(block: &Block, counts: &mut [usize; 4]) -> Slot {
         // 生成中的文字由条目中的回复取代时仍是同一块。
         Block::Assistant(_) | Block::HistoryAssistant(_) => 2,
         Block::Status(_) => 3,
+        // 流式推理预览由持久推理块取代时保持同一块身份，保留单块展开覆盖与浏览光标锚定。
+        Block::Reasoning { .. } => 4,
     };
     let n = counts[kind];
     counts[kind] = n.saturating_add(1);
@@ -118,12 +120,12 @@ impl BlockList {
         range: std::ops::Range<usize>,
         blocks: Vec<Block>,
     ) -> std::ops::Range<usize> {
-        let mut counts = [0; 4];
+        let mut counts = [0; 5];
         let mut available = std::collections::HashMap::new();
         for entry in &self.entries[range.clone()] {
             available.insert(slot_of(&entry.block, &mut counts), entry.id);
         }
-        let mut counts = [0; 4];
+        let mut counts = [0; 5];
         let replacement: Vec<_> = blocks
             .into_iter()
             .map(|block| {

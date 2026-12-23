@@ -40,7 +40,7 @@ else:
 
 | 前景角色 | 深色 | 浅色 | 用途 |
 | --- | --- | --- | --- |
-| User | iris-7 `#8695e3` | iris-10 `#4a54b2` | `USER` / `USER · <channel>` 标题 |
+| User | iris-7 `#8695e3` | iris-10 `#4a54b2` | `USER` / `USER · <channel>` 与 `SLASH` 标题、内联补全选中项 |
 | Assistant | 终端默认前景色 | 终端默认前景色 | agent 标题、正文、输入、评论正文、Warn 正文和面板的标题与内容 |
 | ToolOk | cyan-7 `#2ab0b0` | cyan-10 `#006f6f` | 成功勾号、Info 级的完成结局（整行）、diff 新增行 |
 | ToolErr | signal-red-7 `#e8736c` | signal-red-10 `#b21823` | 失败符号、错误摘要、Error 级状态消息、ERROR 标题和 diff 删除行 |

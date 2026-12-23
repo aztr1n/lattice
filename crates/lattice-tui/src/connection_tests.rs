@@ -784,12 +784,12 @@ fn generating_text_is_replaced_by_the_entry_and_restarts_on_retry() {
         head(2, Some(t), true),
         vec![user(1, t, 1, "prompt"), step(2, t, 0).sent().entry()],
     );
-    // reasoning 不显示，但计入续发的字节位置。
+    // reasoning 与正文均计入续发的字节位置；正文开始后 reasoning 自动折成单行摘要。
     app.apply_view(text(2, 0, 0, &[("Hel", false), ("think", true)]));
     app.apply_view(text(2, 0, 8, &[("lo", false)]));
     let shown = transcript(&app);
     assert!(
-        shown.contains("Hello") && !shown.contains("think"),
+        shown.contains("Hello") && shown.contains("▸ 思考 · think"),
         "{shown}"
     );
     app.push_status(status(NoticeLevel::Info, "after text"));
@@ -1085,7 +1085,7 @@ fn lost_observation_marks_running_tools_unknown_and_keeps_the_turn_running() {
         ],
     );
     let shown = transcript(&app);
-    assert!(shown.contains("  dev.fs.read {} · 运行中"));
+    assert!(shown.contains("  ⠋ dev.fs.read {} · 运行中"), "{shown}");
     assert!(!shown.contains("外部效果"));
     app.apply_view(LocalUpdate::Connection {
         status: ConnectionStatus::Idle,
@@ -1881,9 +1881,48 @@ async fn elapsed_seconds_tick_while_running() {
     assert!(!app.tick_elapsed(start + std::time::Duration::from_secs(9)));
 }
 
-/// 工具行在工具名后写截断的单行参数 JSON；成功行没有 `▸`，运行中写“运行中”。
-#[test]
-fn tool_lines_show_arguments_and_static_running() {
+/// 运行中动态指示按 120ms 节流推进，空闲或离线时归零且不再触发重绘。
+#[tokio::test(start_paused = true)]
+async fn spinner_ticks_throttled_while_running_and_stops_when_idle_or_offline() {
+    let mut app = test_app(true);
+    let t = turn(1);
+    let start = tokio::time::Instant::now();
+    // 空闲时绝不触发重绘。
+    assert!(!app.tick_spinner(start + std::time::Duration::from_millis(500)));
+    assert_eq!(app.spinner_frame, 0);
+
+    open_view(
+        &mut app,
+        head(2, Some(t), true),
+        vec![user(1, t, 1, "prompt"), step(2, t, 0).sent().entry()],
+    );
+    let running_start = tokio::time::Instant::now();
+    assert_eq!(app.spinner_frame, 0);
+    assert!(!app.tick_spinner(running_start + std::time::Duration::from_millis(60)));
+    assert!(app.tick_spinner(running_start + std::time::Duration::from_millis(120)));
+    assert_eq!(app.spinner_frame, 1);
+    assert!(!app.tick_spinner(running_start + std::time::Duration::from_millis(200)));
+    assert!(app.tick_spinner(running_start + std::time::Duration::from_millis(240)));
+    assert_eq!(app.spinner_frame, 2);
+
+    // 断连后立即归零并停止节流重绘。
+    app.connection_lost(&ConnectionStatus::Eof);
+    assert_eq!(app.spinner_frame, 0);
+    assert!(!app.tick_spinner(running_start + std::time::Duration::from_millis(480)));
+
+    // 回到空闲后同样不再触发重绘。
+    app.connected = true;
+    app.apply_view(entry_update(
+        step(2, t, 0).sent().text("done").finished().entry(),
+    ));
+    assert_eq!(app.phase, TurnPhase::Idle);
+    assert_eq!(app.spinner_frame, 0);
+    assert!(!app.tick_spinner(running_start + std::time::Duration::from_secs(2)));
+}
+
+/// 工具行在工具名后写截断的单行参数 JSON；成功行没有 `▸`，运行中带动态指示与“运行中”。
+#[tokio::test(start_paused = true)]
+async fn tool_lines_show_arguments_and_dynamic_running() {
     let mut app = test_app(true);
     let t = turn(1);
     open_view(
@@ -1896,8 +1935,14 @@ fn tool_lines_show_arguments_and_static_running() {
     );
     let shown = transcript(&app);
     assert!(
-        shown.contains(r#"observe__workspace {"path":"a.txt"} · 运行中"#),
+        shown.contains(r#"⠋ observe__workspace {"path":"a.txt"} · 运行中"#),
         "{shown}"
+    );
+    assert!(app.tick_spinner(tokio::time::Instant::now() + std::time::Duration::from_millis(120)));
+    let ticked = transcript(&app);
+    assert!(
+        ticked.contains(r#"⠙ observe__workspace {"path":"a.txt"} · 运行中"#),
+        "{ticked}"
     );
     app.apply_view(entry_update(
         step(2, t, 0).sent().executing().tool(1, true).entry(),
@@ -2296,4 +2341,100 @@ fn detach_store_hints_follow_each_error_as_separate_lines() {
         ],
         "复合交接报告应将每条提示紧贴各自错误，并保留取消和结局顺序"
     );
+}
+
+#[test]
+fn external_editor_statuses_follow_hig_line_order_and_levels() {
+    use crate::connection::editor_failed_status;
+    use crate::editor::EditorError;
+
+    let cases: &[(EditorError, NoticeLevel, &[&str])] = &[
+        (
+            EditorError::InvalidCommand,
+            NoticeLevel::Warn,
+            &[
+                "警告：无法解析外部编辑器命令，输入保持原样",
+                "请检查环境变量 `VISUAL` 或 `EDITOR`",
+            ],
+        ),
+        (
+            EditorError::MissingProgram("nvim".into()),
+            NoticeLevel::Warn,
+            &[
+                "警告：未找到外部编辑器 `nvim`，输入保持原样",
+                "请安装对应编辑器，或设置环境变量 `VISUAL` 或 `EDITOR`",
+            ],
+        ),
+        (
+            EditorError::Aborted("退出码 1".into()),
+            NoticeLevel::Warn,
+            &["警告：外部编辑器未正常退出（退出码 1），输入保持原样"],
+        ),
+        (
+            EditorError::Io("permission denied".into()),
+            NoticeLevel::Error,
+            &[
+                "错误：无法运行外部编辑器，输入保持原样",
+                "详细信息：permission denied",
+            ],
+        ),
+    ];
+
+    for (error, expected_level, expected_lines) in cases {
+        let actual = editor_failed_status(error);
+        assert_eq!(actual.level, *expected_level);
+        assert_eq!(
+            actual.text.lines().collect::<Vec<_>>(),
+            *expected_lines,
+            "外部编辑器提示行不符：{error:?}"
+        );
+    }
+}
+
+#[test]
+fn clipboard_copy_statuses_follow_hig_line_order_and_levels() {
+    use crate::clipboard::{Backend, CopyError};
+    use crate::connection::clipboard_copy_failed_status;
+
+    let cases: &[(CopyError, NoticeLevel, &[&str])] = &[
+        (
+            CopyError::Missing(Backend::Wayland),
+            NoticeLevel::Error,
+            &[
+                "错误：文本超过 1 MiB 且未找到 `wl-copy`，剪贴板保持原样",
+                "请安装 `wl-clipboard`",
+            ],
+        ),
+        (
+            CopyError::Missing(Backend::X11),
+            NoticeLevel::Error,
+            &[
+                "错误：文本超过 1 MiB 且未找到 `xclip`，剪贴板保持原样",
+                "请安装 `xclip`",
+            ],
+        ),
+        (
+            CopyError::Failed("wl-copy 执行失败（退出码 1）".into()),
+            NoticeLevel::Error,
+            &[
+                "错误：文本超过 1 MiB 且无法写入系统剪贴板，剪贴板保持原样",
+                "详细信息：wl-copy 执行失败（退出码 1）",
+            ],
+        ),
+        (
+            CopyError::TooLargeWithoutSession,
+            NoticeLevel::Error,
+            &["错误：未检测到本地图形会话，无法复制超过 1 MiB 的文本，剪贴板保持原样"],
+        ),
+    ];
+
+    for (error, expected_level, expected_lines) in cases {
+        let actual = clipboard_copy_failed_status(error);
+        assert_eq!(actual.level, *expected_level);
+        assert_eq!(
+            actual.text.lines().collect::<Vec<_>>(),
+            *expected_lines,
+            "剪贴板复制提示行不符：{error:?}"
+        );
+    }
 }

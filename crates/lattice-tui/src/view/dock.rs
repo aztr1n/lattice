@@ -29,7 +29,7 @@ impl PanelChoice {
 }
 
 pub(crate) enum Panel {
-    Help(Vec<String>),
+    Help { lines: Vec<String>, scroll: usize },
     Model(Picker),
     Effort(Picker),
 }
@@ -52,6 +52,10 @@ const NO_MODEL: &str = "先用 /model 选择模型";
 const INPUT_PLACEHOLDER: &str = "Enter 发送 · /help 查看命令";
 
 impl Panel {
+    pub(crate) fn help(lines: Vec<String>) -> Self {
+        Self::Help { lines, scroll: 0 }
+    }
+
     pub(crate) fn models(id: u64, current: Option<String>) -> Self {
         Self::Model(Picker::new(
             Some(ModelQuery {
@@ -79,7 +83,7 @@ impl Panel {
 
     fn title(&self) -> &'static str {
         match self {
-            Self::Help(_) => "HELP",
+            Self::Help { .. } => "HELP",
             Self::Model(_) => "MODEL",
             Self::Effort(_) => "EFFORT",
         }
@@ -88,14 +92,7 @@ impl Panel {
     fn picker(&self) -> Option<&Picker> {
         match self {
             Self::Model(picker) | Self::Effort(picker) => Some(picker),
-            Self::Help(_) => None,
-        }
-    }
-
-    fn picker_mut(&mut self) -> Option<&mut Picker> {
-        match self {
-            Self::Model(picker) | Self::Effort(picker) => Some(picker),
-            Self::Help(_) => None,
+            Self::Help { .. } => None,
         }
     }
 }
@@ -156,8 +153,8 @@ impl Picker {
     fn edit(&mut self, action: crate::input::KeyAction) {
         use crate::input::KeyAction;
         match action {
-            KeyAction::Up => self.cursor = self.cursor.saturating_sub(1),
-            KeyAction::Down => {
+            KeyAction::Up | KeyAction::HistoryPrev => self.cursor = self.cursor.saturating_sub(1),
+            KeyAction::Down | KeyAction::HistoryNext => {
                 self.cursor = self
                     .cursor
                     .saturating_add(1)
@@ -171,6 +168,16 @@ impl Picker {
                     }
                     KeyAction::Backspace => {
                         self.filter.pop();
+                    }
+                    KeyAction::DeleteToLineStart => {
+                        self.filter.clear();
+                    }
+                    KeyAction::DeleteWordBack => {
+                        let trimmed = self.filter.trim_end();
+                        let cut = trimmed
+                            .rfind(|c: char| c.is_whitespace())
+                            .map_or(0, |idx| idx + 1);
+                        self.filter.truncate(cut);
                     }
                     KeyAction::ModifiedSpace => self.filter.push(' '),
                     _ => return,
@@ -251,7 +258,7 @@ impl DockState {
     pub(crate) fn query(&self) -> Option<ModelQuery> {
         match self.panel.as_ref()? {
             Panel::Model(picker) | Panel::Effort(picker) => picker.query.clone(),
-            Panel::Help(_) => None,
+            Panel::Help { .. } => None,
         }
     }
 
@@ -329,10 +336,51 @@ impl DockState {
         self.changed = true;
     }
 
-    pub(crate) fn edit_panel(&mut self, action: crate::input::KeyAction) {
-        if let Some(picker) = self.panel.as_mut().and_then(Panel::picker_mut) {
-            picker.edit(action);
-            self.changed = true;
+    pub(crate) fn edit_panel(
+        &mut self,
+        action: crate::input::KeyAction,
+        content_w: u16,
+        visible_rows: usize,
+    ) {
+        match &mut self.panel {
+            Some(Panel::Model(picker) | Panel::Effort(picker)) => {
+                picker.edit(action);
+                self.changed = true;
+            }
+            Some(Panel::Help { lines, scroll }) => {
+                let total = body(&lines.join("\n"), content_w, Style::default()).len();
+                let max_scroll = total.saturating_sub(visible_rows);
+                let step_half = (visible_rows / 2).max(1);
+                let next = match action {
+                    crate::input::KeyAction::Up
+                    | crate::input::KeyAction::HistoryPrev
+                    | crate::input::KeyAction::Insert('k') => {
+                        (*scroll).min(max_scroll).saturating_sub(1)
+                    }
+                    crate::input::KeyAction::Down
+                    | crate::input::KeyAction::HistoryNext
+                    | crate::input::KeyAction::Insert('j') => {
+                        (*scroll).min(max_scroll).saturating_add(1).min(max_scroll)
+                    }
+                    crate::input::KeyAction::DeleteToLineStart => {
+                        (*scroll).min(max_scroll).saturating_sub(step_half)
+                    }
+                    crate::input::KeyAction::DeleteForward => (*scroll)
+                        .min(max_scroll)
+                        .saturating_add(step_half)
+                        .min(max_scroll),
+                    crate::input::KeyAction::Insert('g') | crate::input::KeyAction::Home => 0,
+                    crate::input::KeyAction::Insert('G') | crate::input::KeyAction::End => {
+                        max_scroll
+                    }
+                    _ => return,
+                };
+                if next != *scroll {
+                    *scroll = next;
+                    self.changed = true;
+                }
+            }
+            None => {}
         }
     }
 
@@ -368,6 +416,8 @@ enum Module<'a> {
 
 struct InputModule<'a> {
     input: &'a InputBuffer,
+    slash_mode: bool,
+    suggestions: Option<crate::completion::SuggestionView>,
     focused: bool,
     comments: usize,
     blocked: Option<crate::app::SubmitBlock>,
@@ -399,13 +449,18 @@ impl<'a> Dock<'a> {
         let top = match (app.dock.message(), &app.dock.panel) {
             (Some(status), _) => Module::Message(MessageModule { status }),
             (None, Some(panel)) => Module::Panel(PanelModule { panel }),
-            (None, None) => Module::Input(InputModule {
-                input: &app.input,
-                focused: matches!(app.focus, Focus::Dock),
-                comments: app.drafts.draft_count(),
-                blocked: app.submit_blocked,
-                quit_pending: app.quit_pending(),
-            }),
+            (None, None) => {
+                let focused = matches!(app.focus, Focus::Dock);
+                Module::Input(InputModule {
+                    input: &app.input,
+                    slash_mode: app.completion.is_slash_mode(&app.input),
+                    suggestions: focused.then(|| app.completion.view(&app.input)).flatten(),
+                    focused,
+                    comments: app.drafts.draft_count(),
+                    blocked: app.submit_blocked,
+                    quit_pending: app.quit_pending(),
+                })
+            }
         };
         Self {
             top,
@@ -468,12 +523,21 @@ impl InputModule<'_> {
     }
 
     fn rows(&self, content_w: u16) -> u16 {
-        u16::try_from(input_visual(self.input, content_w).0.len().max(1)).unwrap_or(u16::MAX)
+        let input_rows = input_visual(self.input, content_w).0.len().max(1);
+        let suggestion_rows = self.suggestions.as_ref().map_or(0, |s| s.rows.len());
+        u16::try_from(input_rows.saturating_add(suggestion_rows)).unwrap_or(u16::MAX)
     }
 
     fn render(&self, frame: &mut Frame, title: Rect, area: Rect) {
         let (visual, cursor_row, cursor_col) = input_visual(self.input, area.width);
-        let height = usize::from(area.height);
+        let total_h = usize::from(area.height);
+        let sugg_wanted = self.suggestions.as_ref().map_or(0, |s| s.rows.len());
+        let sugg_h = if total_h <= 1 {
+            0
+        } else {
+            sugg_wanted.min(total_h.saturating_sub(1))
+        };
+        let height = total_h.saturating_sub(sugg_h);
         let scroll = cursor_row.saturating_sub(height.saturating_sub(1));
         let below = visual.len().saturating_sub(scroll + height);
         let mut right = Vec::new();
@@ -482,6 +546,9 @@ impl InputModule<'_> {
         }
         if below > 0 {
             right.push(format!("↓ {below} 行"));
+        }
+        if self.suggestions.is_some() {
+            right.push("Tab 补全 · Esc 收起".into());
         }
         match self.blocked {
             Some(crate::app::SubmitBlock::Running) => {
@@ -497,12 +564,18 @@ impl InputModule<'_> {
         } else if self.comments > 0 {
             right.push(format!("{} 条评论待发送", self.comments));
         }
+        let title_label = if self.slash_mode { "SLASH" } else { "USER" };
         frame.render_widget(
-            Paragraph::new(title_line("USER", Role::User, &right, title.width as usize)),
+            Paragraph::new(title_line(
+                title_label,
+                Role::User,
+                &right,
+                title.width as usize,
+            )),
             title,
         );
         // 输入区不显示提示符，正文与对话记录正文同列；输入为空时显示一行占位提示。
-        let shown = if self.input.is_empty() {
+        let mut shown = if self.input.is_empty() {
             vec![Line::from(Span::styled(
                 INPUT_PLACEHOLDER,
                 role_style(Role::DimMeta),
@@ -515,6 +588,32 @@ impl InputModule<'_> {
                 .map(|text| Line::from(Span::styled(text.clone(), role_style(Role::Assistant))))
                 .collect::<Vec<_>>()
         };
+        if sugg_h > 0
+            && let Some(sugg) = &self.suggestions
+        {
+            let col_w = crate::completion::SLASH_COMMANDS
+                .iter()
+                .map(|spec| display_width(spec.command))
+                .max()
+                .unwrap_or(0);
+            for row in sugg.rows.iter().take(sugg_h) {
+                let (primary_style, secondary_style) = if row.selected {
+                    (
+                        role_style(Role::User).add_modifier(ratatui::style::Modifier::BOLD),
+                        role_style(Role::Assistant),
+                    )
+                } else {
+                    (role_style(Role::DimMeta), role_style(Role::DimMeta))
+                };
+                let pad = col_w.saturating_sub(display_width(row.command));
+                let spans = vec![
+                    Span::styled(row.command, primary_style),
+                    Span::raw(format!("{}  ", " ".repeat(pad))),
+                    Span::styled(row.description, secondary_style),
+                ];
+                shown.push(clip_spans(spans, area.width));
+            }
+        }
         frame.render_widget(Paragraph::new(shown), area);
         let y = cursor_row.saturating_sub(scroll) as u16;
         let x = cursor_col as u16;
@@ -534,13 +633,24 @@ impl PanelModule<'_> {
                 .and_then(Picker::chosen)
                 .map_or(DockIntent::None, DockIntent::Choose),
             action if self.panel.picker().is_some() => DockIntent::EditPanel(action),
+            action @ (crate::input::KeyAction::Up
+            | crate::input::KeyAction::Down
+            | crate::input::KeyAction::HistoryPrev
+            | crate::input::KeyAction::HistoryNext
+            | crate::input::KeyAction::DeleteToLineStart
+            | crate::input::KeyAction::DeleteForward
+            | crate::input::KeyAction::Home
+            | crate::input::KeyAction::End
+            | crate::input::KeyAction::Insert('j' | 'k' | 'g' | 'G')) => {
+                DockIntent::EditPanel(action)
+            }
             _ => DockIntent::None,
         }
     }
 
     fn rows(&self, content_w: u16) -> u16 {
         let rows = match self.panel {
-            Panel::Help(lines) => body(&lines.join("\n"), content_w, Style::default()).len(),
+            Panel::Help { lines, .. } => body(&lines.join("\n"), content_w, Style::default()).len(),
             Panel::Model(picker) | Panel::Effort(picker) => {
                 let matches = picker.matches();
                 let content_rows = if matches.is_empty() {
@@ -557,31 +667,52 @@ impl PanelModule<'_> {
     }
 
     fn render(&self, frame: &mut Frame, title: Rect, area: Rect) {
-        frame.render_widget(
-            Paragraph::new(title_line(
-                self.panel.title(),
-                Role::Assistant,
-                &[if self.panel.picker().is_some() {
-                    "Enter 选定 · Esc 取消"
-                } else {
-                    "Esc 关闭"
-                }
-                .into()],
-                title.width as usize,
-            )),
-            title,
-        );
-        if let Panel::Help(lines) = self.panel {
+        if let Panel::Help { lines, scroll } = self.panel {
+            let wrapped = body(&lines.join("\n"), area.width, role_style(Role::Assistant));
+            let visible_h = usize::from(area.height);
+            let max_scroll = wrapped.len().saturating_sub(visible_h);
+            let clamped = (*scroll).min(max_scroll);
+            let below = wrapped
+                .len()
+                .saturating_sub(clamped.saturating_add(visible_h));
+            let mut right = Vec::new();
+            if clamped > 0 {
+                right.push(format!("↑ {clamped} 行"));
+            }
+            if below > 0 {
+                right.push(format!("↓ {below} 行"));
+            }
+            right.push("Esc 关闭".into());
             frame.render_widget(
-                Paragraph::new(body(
-                    &lines.join("\n"),
-                    area.width,
-                    role_style(Role::Assistant),
+                Paragraph::new(title_line(
+                    "HELP",
+                    Role::Assistant,
+                    &right,
+                    title.width as usize,
                 )),
+                title,
+            );
+            frame.render_widget(
+                Paragraph::new(
+                    wrapped
+                        .into_iter()
+                        .skip(clamped)
+                        .take(visible_h)
+                        .collect::<Vec<_>>(),
+                ),
                 area,
             );
             return;
         }
+        frame.render_widget(
+            Paragraph::new(title_line(
+                self.panel.title(),
+                Role::Assistant,
+                &["Enter 选定 · Esc 取消".into()],
+                title.width as usize,
+            )),
+            title,
+        );
         let picker = self.panel.picker().expect("选择面板");
         let matches = picker.matches();
         let height = usize::from(area.height.saturating_sub(1));

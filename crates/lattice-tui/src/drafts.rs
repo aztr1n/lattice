@@ -100,6 +100,16 @@ impl Drafts {
             .map(|editor| &editor.input)
     }
 
+    pub(crate) fn current_editor(&self) -> Option<&InputBuffer> {
+        self.editor.as_ref().map(|editor| &editor.input)
+    }
+
+    pub(crate) fn replace_editor_input(&mut self, input: InputBuffer) {
+        if let Some(editor) = &mut self.editor {
+            editor.input = input;
+        }
+    }
+
     pub(crate) fn start_edit(&mut self, id: BlockId) -> bool {
         if self.is_editing() {
             return false;
@@ -155,8 +165,14 @@ impl Drafts {
 
     pub(crate) fn edit(&mut self, action: &KeyAction, width: u16) {
         if let Some(editor) = &mut self.editor {
-            editor.input.edit(action, width);
+            let _ = editor.input.edit(action, width);
         }
+    }
+
+    pub(crate) fn backslash_newline(&mut self) -> bool {
+        self.editor
+            .as_mut()
+            .is_some_and(|editor| editor.input.backslash_newline())
     }
 
     pub(crate) fn remove_draft(&mut self, id: BlockId) -> Option<Location> {

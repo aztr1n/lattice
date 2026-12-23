@@ -10,13 +10,18 @@ pub(super) fn render(frame: &mut Frame, app: &App, browse: Option<&str>, area: R
     );
 }
 
-/// 翻看提示与浏览时的操作提示合为一个字段。
+/// 翻看提示、复制回执提示与浏览时的操作提示合为一个字段。
 fn browse_field(app: &App, below: usize, browse: Option<&str>) -> Option<String> {
-    let scrolled = (!app.viewport.following() && below > 0).then(|| format!("↓ {below} 行"));
-    match (scrolled, browse) {
-        (Some(scrolled), Some(browse)) => Some(format!("{scrolled} · {browse}")),
-        (scrolled, browse) => scrolled.or_else(|| browse.map(str::to_owned)),
+    let mut parts = Vec::new();
+    if !app.viewport.following() && below > 0 {
+        parts.push(format!("↓ {below} 行"));
     }
+    if let Some(copied) = copy_notice_text(app) {
+        parts.push(copied.to_owned());
+    } else if let Some(browse) = browse {
+        parts.push(browse.to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// `browse` 是焦点在对话记录时光标处的操作提示，与翻看提示同占一个字段。
@@ -500,7 +505,7 @@ mod tests {
                 cancelling
                     .spans
                     .iter()
-                    .any(|span| span.content == "取消中 12s"
+                    .any(|span| span.content == "⠋ 取消中 12s"
                         && span.style.fg == Some(palette.status_cancel))
             );
             // 断连时只写“已离线”，替换运行状态，不计时。

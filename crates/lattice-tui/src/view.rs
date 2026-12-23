@@ -23,10 +23,24 @@ pub(crate) use dock::{Dock, DockIntent, DockState, ModelQuery, Panel, PanelChoic
 
 #[cfg(test)]
 pub(crate) fn statusline_text(app: &App, width: usize) -> String {
-    statusline::line(app, None, width).to_string()
+    let hint = matches!(app.focus, Focus::Transcript(_))
+        .then(|| {
+            let transcript = render_transcript(app, app.term_width.max(1));
+            browse_hint(app, &transcript)
+        })
+        .flatten();
+    statusline::line(app, hint, width).to_string()
 }
 
 const CTRL_C_HINT: &str = "再按 Ctrl+C 退出";
+pub(crate) const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const LIVE_REASONING_PREVIEW_LINES: usize = 3;
+const MAX_EXPANDED_REASONING_LINES: usize = 400;
+const MAX_TOOL_DETAIL_LINES: usize = 200;
+
+fn spinner(app: &App) -> &'static str {
+    SPINNER_FRAMES[app.spinner_frame % SPINNER_FRAMES.len()]
+}
 
 pub(crate) struct Viewport {
     /// First visible transcript row.
@@ -82,6 +96,33 @@ impl Viewport {
         let max = content_rows.saturating_sub(height);
         self.scroll = self.scroll.saturating_add(height.saturating_sub(1)).min(max);
         if self.scroll >= max { self.follow = true; }
+    }
+
+    pub(crate) fn half_page_up(&mut self, height: usize) {
+        self.height = height;
+        self.follow = false;
+        let step = (height / 2).max(1);
+        self.scroll = self.scroll.saturating_sub(step);
+    }
+
+    pub(crate) fn half_page_down(&mut self, content_rows: usize, height: usize) {
+        (self.rows, self.height) = (content_rows, height);
+        if self.follow {
+            return;
+        }
+        let max = content_rows.saturating_sub(height);
+        let step = (height / 2).max(1);
+        self.scroll = self.scroll.saturating_add(step).min(max);
+        if self.scroll >= max {
+            self.follow = true;
+        }
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_top(&mut self, content_rows: usize, height: usize) {
+        (self.rows, self.height) = (content_rows, height);
+        self.follow = false;
+        self.scroll = 0;
     }
 
     #[allow(clippy::wrong_self_convention)]
@@ -144,7 +185,6 @@ fn status_surface_style() -> Style {
 #[rustfmt::skip]
 pub(crate) fn symbol(state: SymbolKind) -> &'static str {
     match state {
-        SymbolKind::Running => "·",
         SymbolKind::Ok => "✓",
         SymbolKind::Failed | SymbolKind::Cancelled => "✗",
     }
@@ -152,7 +192,6 @@ pub(crate) fn symbol(state: SymbolKind) -> &'static str {
 
 #[derive(Clone, Copy)]
 pub(crate) enum SymbolKind {
-    Running,
     Ok,
     Failed,
     Cancelled,
@@ -202,18 +241,65 @@ fn browse_hint(app: &App, transcript: &Transcript) -> Option<&'static str> {
     if app.drafts.is_editing() {
         None
     } else if transcript.comment_navigation(cursor).is_some() {
-        Some("Enter 评论")
+        if transcript
+            .code_blocks
+            .get(cursor.row)
+            .and_then(Option::as_ref)
+            .is_some()
+        {
+            Some("Enter 评论 · y 复制代码")
+        } else {
+            Some("Enter 评论 · y 复制")
+        }
     } else if app.drafts.has_draft(cursor.block.id) {
         Some("Enter 编辑 · Delete 删除")
+    } else if let Some(expanded) = app.reasoning_block_state(cursor.block.id) {
+        Some(if expanded {
+            "Enter 折叠思考"
+        } else {
+            "Enter 展开思考"
+        })
+    } else if let Some(expanded) = app.tool_block_state(cursor.block.id) {
+        Some(if expanded {
+            "Enter 折叠工具"
+        } else {
+            "Enter 展开工具"
+        })
     } else {
         Some("此处不可评论")
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyKind {
+    CodeBlock,
+    Reply,
+}
+
+impl CopyKind {
+    pub(crate) fn success_label(self, outcome: &crate::clipboard::CopyOutcome) -> &'static str {
+        match outcome {
+            crate::clipboard::CopyOutcome::Osc52(_) => "已通过 OSC 52 发送复制",
+            crate::clipboard::CopyOutcome::SystemClipboard => match self {
+                Self::CodeBlock => "已复制代码块",
+                Self::Reply => "已复制回复",
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CopySelection {
+    pub(crate) kind: CopyKind,
+    pub(crate) text: String,
 }
 
 /// One source of truth for transcript rendering and viewport row counts.
 pub(crate) struct Transcript {
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) owners: Vec<BlockPosition>,
+    pub(crate) code_blocks: Vec<Option<std::rc::Rc<str>>>,
+    pub(crate) jump_rows: Vec<usize>,
     pub(crate) editor_cursor: Option<(usize, usize)>,
     /// 编辑器折行宽度；与 `editor_cursor` 同时设置。
     editor_width: Option<u16>,
@@ -322,10 +408,14 @@ fn format_context_edit(edit: &lattice_local::ContextEdit) -> String {
 pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
     let mut lines = Vec::new();
     let mut owners = Vec::new();
+    let mut code_blocks = Vec::new();
+    let mut jump_rows = Vec::new();
     let mut anchors = Vec::new();
     let mut ending_items = std::collections::HashMap::new();
     let mut cache = app.markdown_cache.borrow_mut();
     let mut assistant_header = false;
+    let mut prev_detail_multiline = false;
+    let spin = spinner(app);
     let mut agent: Option<&str> = None;
     let mut turn: Option<lattice_local::TurnId> = None;
     let mut turn_node: Option<lattice_local::NodeId> = None;
@@ -337,6 +427,7 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
             lines.extend(body(text, content_w, role_style(Role::DimMeta)));
         }
         owners.extend((0..lines.len()).map(|row| BlockPosition { id: *id, row }));
+        code_blocks.resize(lines.len(), None);
     }
     for entry in &app.blocks.entries {
         let block = &entry.block;
@@ -353,8 +444,11 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
                 turn_node = None;
                 agent = None;
                 assistant_header = false;
+                prev_detail_multiline = false;
                 let title = format!("CONTEXT · {}", op.channel());
-                transcript_title(&mut lines, &title, Role::DimMeta, Some(*node), content_w);
+                let title_row =
+                    transcript_title(&mut lines, &title, Role::DimMeta, Some(*node), content_w);
+                jump_rows.push(title_row);
                 for edit in op.edits() {
                     let summary = format_context_edit(edit);
                     lines.extend(body(&summary, content_w, role_style(Role::DimMeta)));
@@ -380,6 +474,7 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
                         assistant_header = false;
                         ensure_assistant_header(
                             &mut lines,
+                            &mut jump_rows,
                             &mut assistant_header,
                             agent,
                             turn_node,
@@ -394,6 +489,7 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
                     if key.ordinal == 0 {
                         ensure_assistant_header(
                             &mut lines,
+                            &mut jump_rows,
                             &mut assistant_header,
                             agent,
                             turn_node,
@@ -407,37 +503,73 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
                     .take()
                     .map_or((None, None), |(n, ch)| (Some(n), Some(ch)));
                 let title = input_title(channel);
-                transcript_title(&mut lines, &title, Role::User, node, content_w);
-                lines.extend(
-                    cache
-                        .render(text, content_w)
-                        .iter()
-                        .map(|row| row.line.clone()),
-                );
+                let title_row = transcript_title(&mut lines, &title, Role::User, node, content_w);
+                jump_rows.push(title_row);
+                code_blocks.resize(lines.len(), None);
+                let rendered = cache.render(text, content_w);
+                for (index, row) in rendered.iter().enumerate() {
+                    if row.block_start {
+                        jump_rows.push(lines.len().saturating_add(index));
+                    }
+                    code_blocks.push(row.code_block.clone());
+                }
+                lines.extend(rendered.iter().map(|row| row.line.clone()));
                 assistant_header = false;
+                prev_detail_multiline = false;
             }
             Block::SentComments(comments) => {
                 let (node, channel) = input_header
                     .take()
                     .map_or((None, None), |(n, ch)| (Some(n), Some(ch)));
                 let title = input_title(channel);
-                transcript_title(&mut lines, &title, Role::User, node, content_w);
+                let title_row = transcript_title(&mut lines, &title, Role::User, node, content_w);
+                jump_rows.push(title_row);
                 comments::render_sent_cards(&mut lines, comments, content_w);
                 assistant_header = false;
+                prev_detail_multiline = false;
+            }
+            Block::Reasoning { text, .. } if text.trim().is_empty() => {}
+            Block::Reasoning { text, live } => {
+                ensure_assistant_header(
+                    &mut lines,
+                    &mut jump_rows,
+                    &mut assistant_header,
+                    agent,
+                    turn_node,
+                    content_w,
+                );
+                if prev_detail_multiline {
+                    separate(&mut lines);
+                }
+                jump_rows.push(lines.len());
+                let expanded = app.is_reasoning_expanded(entry.id);
+                lines.extend(reasoning_lines(text, *live, expanded, spin, content_w));
+                prev_detail_multiline = *live || expanded;
             }
             Block::HistoryAssistant(text) => {
                 if !text.text.is_empty() {
                     ensure_assistant_header(
                         &mut lines,
+                        &mut jump_rows,
                         &mut assistant_header,
                         agent,
                         turn_node,
                         content_w,
                     );
+                    if prev_detail_multiline {
+                        separate(&mut lines);
+                        prev_detail_multiline = false;
+                    }
+                    code_blocks.resize(lines.len(), None);
                     let rendered = cache.render(&text.text, content_w);
-                    if app.turn_closed(text.fragment.turn) {
-                        for (index, row) in rendered.iter().enumerate() {
-                            let at = lines.len().saturating_add(index);
+                    let closed = app.turn_closed(text.fragment.turn);
+                    for (index, row) in rendered.iter().enumerate() {
+                        let at = lines.len().saturating_add(index);
+                        if row.block_start {
+                            jump_rows.push(at);
+                        }
+                        code_blocks.push(row.code_block.clone());
+                        if closed {
                             if let Some(element) = &row.element
                                 && let Some(anchor) = text.anchor(element.range.clone())
                             {
@@ -461,36 +593,60 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
             Block::Assistant(text) => {
                 ensure_assistant_header(
                     &mut lines,
+                    &mut jump_rows,
                     &mut assistant_header,
                     agent,
                     turn_node,
                     content_w,
                 );
-                lines.extend(
-                    cache
-                        .render(text, content_w)
-                        .iter()
-                        .map(|row| row.line.clone()),
-                );
+                if prev_detail_multiline {
+                    separate(&mut lines);
+                    prev_detail_multiline = false;
+                }
+                code_blocks.resize(lines.len(), None);
+                let rendered = cache.render(text, content_w);
+                for (index, row) in rendered.iter().enumerate() {
+                    if row.block_start {
+                        jump_rows.push(lines.len().saturating_add(index));
+                    }
+                    code_blocks.push(row.code_block.clone());
+                }
+                lines.extend(rendered.iter().map(|row| row.line.clone()));
             }
             Block::Tool {
                 name,
                 arguments,
+                arguments_value,
                 state,
+                output,
                 subcalls,
                 ..
             } => {
                 ensure_assistant_header(
                     &mut lines,
+                    &mut jump_rows,
                     &mut assistant_header,
                     agent,
                     turn_node,
                     content_w,
                 );
-                lines.extend(tool_lines(name, arguments, state, content_w));
-                for call in subcalls {
-                    lines.extend(subcall_lines(call, content_w));
+                if prev_detail_multiline {
+                    separate(&mut lines);
                 }
+                jump_rows.push(lines.len());
+                let expanded = app.is_tool_expanded(entry.id);
+                lines.extend(tool_block_lines(
+                    name,
+                    arguments,
+                    arguments_value.as_ref(),
+                    state,
+                    output.as_ref(),
+                    subcalls,
+                    spin,
+                    expanded,
+                    content_w,
+                ));
+                prev_detail_multiline = expanded;
             }
             Block::Status(status) => {
                 // Dock 暂驻的那一条不在对话记录重复显示；释放或被顶掉后在原本的
@@ -506,12 +662,14 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
                 if in_segment {
                     ensure_assistant_header(
                         &mut lines,
+                        &mut jump_rows,
                         &mut assistant_header,
                         agent,
                         turn_node,
                         content_w,
                     );
                 }
+                prev_detail_multiline = false;
                 lines.extend(body(
                     &status_text(status),
                     content_w,
@@ -523,21 +681,27 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
             id: entry.id,
             row: row.saturating_sub(start),
         }));
+        code_blocks.resize(lines.len(), None);
     }
     let wait_start = lines.len();
     if let Some(wait_text) = app.submission_wait_text() {
         separate(&mut lines);
-        let text = format!("{} {wait_text}", symbol(SymbolKind::Running));
+        let text = format!("{spin} {wait_text}");
         lines.extend(body(&text, content_w, role_style(Role::DimMeta)));
         owners.extend((wait_start..lines.len()).map(|row| BlockPosition {
             id: crate::blocks::BlockId::SubmissionWait,
             row: row.saturating_sub(wait_start),
         }));
+        code_blocks.resize(lines.len(), None);
     }
     cache.finish_render();
+    jump_rows.sort_unstable();
+    jump_rows.dedup();
     let mut transcript = Transcript {
         lines,
         owners,
+        code_blocks,
+        jump_rows,
         editor_width: None,
         editor_cursor: None,
         anchors,
@@ -564,26 +728,65 @@ fn transcript_title(
     role: Role,
     node: Option<lattice_local::NodeId>,
     content_w: u16,
-) {
+) -> usize {
     separate(lines);
+    let title_row = lines.len();
     let right = node
         .map(|id| format!("@{}", id.0))
         .into_iter()
         .collect::<Vec<_>>();
     lines.push(title_line(title, role, &right, usize::from(content_w)));
+    title_row
 }
 
 /// 助手段标题线在所属轮次首个 Step 节点之前输出，右端标注 `@<node>`。
 fn ensure_assistant_header(
     lines: &mut Vec<Line<'static>>,
+    jump_rows: &mut Vec<usize>,
     shown: &mut bool,
     agent: Option<&str>,
     node: Option<lattice_local::NodeId>,
     content_w: u16,
 ) {
     if !*shown && let (Some(agent), Some(node)) = (agent, node) {
-        transcript_title(lines, agent, Role::Assistant, Some(node), content_w);
+        let title_row = transcript_title(lines, agent, Role::Assistant, Some(node), content_w);
+        jump_rows.push(title_row);
         *shown = true;
+    }
+}
+
+impl Transcript {
+    /// 仅在可评论的已关闭助手正文行上允许复制：`whole_block == false` 时优先复制无框线代码块，
+    /// 否则复制所属回复块的未软折行原文。
+    pub(crate) fn copy_at(
+        &self,
+        cursor: browse::BrowseCursor,
+        app: &App,
+        whole_block: bool,
+    ) -> Option<CopySelection> {
+        self.comment_navigation(cursor)?;
+        if !whole_block
+            && let Some(Some(code)) = self.code_blocks.get(cursor.row)
+            && !code.is_empty()
+        {
+            return Some(CopySelection {
+                kind: CopyKind::CodeBlock,
+                text: code.to_string(),
+            });
+        }
+        let entry = app
+            .blocks
+            .entries
+            .iter()
+            .find(|entry| entry.id == cursor.block.id)?;
+        let Block::HistoryAssistant(reply) = &entry.block else {
+            return None;
+        };
+        let clean = reply.text.trim_end_matches(['\r', '\n']);
+        (!clean.is_empty()).then(|| CopySelection {
+            kind: CopyKind::Reply,
+            text: clean.to_owned(),
+        })
     }
 }
 
@@ -618,16 +821,417 @@ fn hanging(lines: Vec<Line<'static>>, first: Option<Span<'static>>) -> Vec<Line<
         .collect()
 }
 
-fn subcall_lines(call: &crate::app::Subcall, content_w: u16) -> Vec<Line<'static>> {
+/// 渲染模型推理块：
+/// - `expanded == true`：展开显示完整内容（最多 400 视觉行，超出带省略提示）；
+/// - `live && !expanded`：流式预览最近 3 个非空视觉行；
+/// - `!live && !expanded`：单行摘要 `▸ 思考（n 行）· <首行预览>`。
+fn reasoning_lines(
+    text: &str,
+    live: bool,
+    expanded: bool,
+    spin: &str,
+    content_w: u16,
+) -> Vec<Line<'static>> {
+    let dim = role_style(Role::DimMeta);
+    let width = usize::from(content_w);
+    if width == 0 {
+        return Vec::new();
+    }
+    let trimmed = text.trim_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        return Vec::new();
+    }
+    let logical_lines = trimmed.lines().count().max(1);
+    let count_suffix = if logical_lines > 1 {
+        format!(" · {logical_lines} 行")
+    } else {
+        String::new()
+    };
+    if !live && !expanded {
+        let prefix = format!("▸ 思考{count_suffix}");
+        let first = trimmed
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        let preview = wrapping::expand_tabs(first);
+        let prefix_w = display_width(&prefix);
+        let sep = " · ";
+        let room = width.saturating_sub(prefix_w + display_width(sep));
+        let summary = if preview.is_empty() || room < 2 {
+            truncate_display(&prefix, width)
+        } else if display_width(&preview) <= room {
+            format!("{prefix}{sep}{preview}")
+        } else {
+            format!("{prefix}{sep}{}…", truncate_display(&preview, room - 1))
+        };
+        return vec![Line::from(Span::styled(summary, dim))];
+    }
+    let header = match (expanded, live) {
+        (true, true) => format!("▾ {spin} 思考中{count_suffix}"),
+        (true, false) => format!("▾ 思考{count_suffix}"),
+        (false, true) => format!("▸ {spin} 思考中{count_suffix}"),
+        (false, false) => unreachable!(),
+    };
+    let mut out = vec![Line::from(Span::styled(
+        truncate_display(&header, width),
+        dim,
+    ))];
+    let body_w = width.saturating_sub(4);
+    if body_w == 0 {
+        return out;
+    }
+    let quote_line = |line: Line<'static>| -> Line<'static> {
+        let has_text = line.spans.iter().any(|span| !span.content.is_empty());
+        let prefix = if has_text { "  ▎ " } else { "  ▎" };
+        let mut spans = Vec::with_capacity(line.spans.len() + 1);
+        spans.push(Span::styled(prefix, dim));
+        spans.extend(line.spans);
+        Line::from(spans)
+    };
+    if expanded {
+        let mut shown = 0usize;
+        let mut truncated = false;
+        for logical in trimmed.lines() {
+            if shown >= MAX_EXPANDED_REASONING_LINES {
+                truncated = true;
+                break;
+            }
+            let wrapped = if logical.is_empty() {
+                vec![Line::default()]
+            } else {
+                wrapping::wrap(
+                    vec![Span::styled(
+                        wrapping::expand_tabs(logical).into_owned(),
+                        dim,
+                    )],
+                    body_w,
+                )
+            };
+            for row in wrapped {
+                if shown >= MAX_EXPANDED_REASONING_LINES {
+                    truncated = true;
+                    break;
+                }
+                out.push(quote_line(row));
+                shown += 1;
+            }
+            if truncated {
+                break;
+            }
+        }
+        if truncated {
+            let notice = format!("…（仅显示前 {MAX_EXPANDED_REASONING_LINES} 行）");
+            out.push(Line::from(Span::styled(
+                format!("  ▎ {}", truncate_display(&notice, body_w)),
+                dim,
+            )));
+        }
+    } else {
+        let mut tail = Vec::with_capacity(LIVE_REASONING_PREVIEW_LINES);
+        for logical in trimmed.lines().rev() {
+            if logical.trim().is_empty() {
+                continue;
+            }
+            let wrapped = wrapping::wrap(
+                vec![Span::styled(
+                    wrapping::expand_tabs(logical).into_owned(),
+                    dim,
+                )],
+                body_w,
+            );
+            for row in wrapped.into_iter().rev() {
+                tail.push(quote_line(row));
+                if tail.len() >= LIVE_REASONING_PREVIEW_LINES {
+                    break;
+                }
+            }
+            if tail.len() >= LIVE_REASONING_PREVIEW_LINES {
+                break;
+            }
+        }
+        tail.reverse();
+        out.extend(tail);
+    }
+    out
+}
+
+fn act_script<'a>(name: &str, arguments: Option<&'a serde_json::Value>) -> Option<&'a str> {
+    if name != "act" {
+        return None;
+    }
+    let obj = arguments?.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    obj.get("script")?.as_str()
+}
+
+fn act_summary(script: &str) -> (usize, String) {
+    let trimmed = script.trim_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        return (0, String::new());
+    }
+    let line_count = trimmed.lines().count();
+    let first = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .or_else(|| trimmed.lines().map(str::trim).find(|line| !line.is_empty()))
+        .unwrap_or("");
+    (line_count, wrapping::expand_tabs(first).into_owned())
+}
+
+fn act_output<'a>(
+    name: &str,
+    output: Option<&'a crate::app::ToolOutput>,
+) -> Option<(&'a str, &'a serde_json::Value)> {
+    if name != "act" {
+        return None;
+    }
+    let crate::app::ToolOutput::Json(value) = output? else {
+        return None;
+    };
+    let obj = value.as_object()?;
+    if obj.len() != 2 {
+        return None;
+    }
+    let printed = obj.get("printed")?.as_str()?;
+    let ret = obj.get("value")?;
+    Some((printed, ret))
+}
+
+fn is_empty_json_args(value: &serde_json::Value) -> bool {
+    value.is_null() || value.as_object().is_some_and(serde_json::Map::is_empty)
+}
+
+fn render_json_value_box(
+    label: &str,
+    value: &serde_json::Value,
+    width: usize,
+) -> Vec<Line<'static>> {
+    if let Some(text) = value.as_str()
+        && text.contains('\n')
+    {
+        return crate::markdown::render_tool_code_box(
+            label,
+            &[],
+            text,
+            width,
+            MAX_TOOL_DETAIL_LINES,
+        );
+    }
+    let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    crate::markdown::render_tool_code_box(label, &["json"], &pretty, width, MAX_TOOL_DETAIL_LINES)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tool_block_lines(
+    name: &str,
+    arguments: &str,
+    arguments_value: Option<&serde_json::Value>,
+    state: &ToolState,
+    output: Option<&crate::app::ToolOutput>,
+    subcalls: &[crate::app::Subcall],
+    spin: &'static str,
+    expanded: bool,
+    content_w: u16,
+) -> Vec<Line<'static>> {
+    let dim = role_style(Role::DimMeta);
+    let script = act_script(name, arguments_value);
+    let (title, inline_preview, preview_sep) = if let Some(script) = script {
+        let (line_count, first_line) = act_summary(script);
+        let title = if line_count > 1 {
+            format!("{name} · {line_count} 行")
+        } else {
+            name.to_owned()
+        };
+        let preview = if expanded { String::new() } else { first_line };
+        let sep = if line_count > 1 { " · " } else { " " };
+        (title, preview, sep)
+    } else {
+        (
+            name.to_owned(),
+            if expanded {
+                String::new()
+            } else {
+                arguments.to_owned()
+            },
+            " ",
+        )
+    };
+    let mut lines = tool_heading_lines(
+        &title,
+        &inline_preview,
+        preview_sep,
+        state,
+        spin,
+        expanded,
+        content_w,
+    );
+    if !expanded {
+        for call in subcalls {
+            lines.extend(subcall_lines(call, spin, false, content_w));
+        }
+        return lines;
+    }
+
+    let detail_w = usize::from(content_w.saturating_sub(2));
+    let mut has_detail = matches!(state, ToolState::Failed { error: Some(_), .. });
+
+    // 1. 脚本或完整参数
+    if detail_w > 0 {
+        if let Some(script) = script {
+            if !script.trim().is_empty() {
+                lines.extend(hanging(
+                    crate::markdown::render_tool_code_box(
+                        "starlark",
+                        &["starlark", "python"],
+                        script,
+                        detail_w,
+                        MAX_TOOL_DETAIL_LINES,
+                    ),
+                    None,
+                ));
+                has_detail = true;
+            }
+        } else if let Some(val) = arguments_value
+            && !is_empty_json_args(val)
+        {
+            lines.extend(hanging(render_json_value_box("参数", val, detail_w), None));
+            has_detail = true;
+        } else if !arguments.is_empty() && arguments != "{}" {
+            lines.extend(hanging(
+                crate::markdown::render_tool_code_box(
+                    "参数",
+                    &["json"],
+                    arguments,
+                    detail_w,
+                    MAX_TOOL_DETAIL_LINES,
+                ),
+                None,
+            ));
+            has_detail = true;
+        }
+    }
+
+    // 2. 子调用及其完整参数与外部效果
+    for call in subcalls {
+        lines.extend(subcall_lines(call, spin, true, content_w));
+        has_detail = true;
+    }
+
+    // 3. 工具返回结果
+    if let Some((printed, ret)) = act_output(name, output) {
+        if !printed.is_empty() && detail_w > 0 {
+            lines.extend(hanging(
+                crate::markdown::render_tool_code_box(
+                    "输出",
+                    &[],
+                    printed,
+                    detail_w,
+                    MAX_TOOL_DETAIL_LINES,
+                ),
+                None,
+            ));
+            has_detail = true;
+        }
+        if !ret.is_null() && detail_w > 0 {
+            lines.extend(hanging(
+                render_json_value_box("返回值", ret, detail_w),
+                None,
+            ));
+            has_detail = true;
+        }
+        if printed.is_empty() && ret.is_null() {
+            lines.extend(hanging(
+                body("无返回输出", content_w.saturating_sub(2), dim),
+                None,
+            ));
+            has_detail = true;
+        }
+    } else if let Some(crate::app::ToolOutput::Json(val)) = output {
+        if detail_w > 0 {
+            lines.extend(hanging(render_json_value_box("结果", val, detail_w), None));
+            has_detail = true;
+        }
+    } else if let Some(crate::app::ToolOutput::OutputTooLarge { byte_length }) = output {
+        lines.extend(hanging(
+            body(
+                &format!("结果内容超过保存上限（{byte_length} B），原文未保存"),
+                content_w.saturating_sub(2),
+                dim,
+            ),
+            None,
+        ));
+        has_detail = true;
+    }
+
+    if !has_detail {
+        lines.extend(hanging(
+            body("无更多详情", content_w.saturating_sub(2), dim),
+            None,
+        ));
+    }
+    lines
+}
+
+fn subcall_lines(
+    call: &crate::app::Subcall,
+    spin: &'static str,
+    expanded: bool,
+    content_w: u16,
+) -> Vec<Line<'static>> {
     use lattice_local::IncompleteReason;
     let width = content_w.saturating_sub(2);
-    let mut lines = tool_lines(&call.name, &call.arguments, &call.state, width);
+    let show_args_box = expanded && !call.arguments.is_empty() && call.arguments != "{}";
+    let inline_args = if show_args_box { "" } else { &call.arguments };
+    let mut lines = tool_heading_lines(
+        &call.name,
+        inline_args,
+        " ",
+        &call.state,
+        spin,
+        false,
+        width,
+    );
+    let mut truncated_notice = None;
+    if show_args_box {
+        let box_w = usize::from(width.saturating_sub(2));
+        if box_w > 0 {
+            let truncated_preview = call.arguments_bytes > call.arguments.len() as u64;
+            let box_lines = if !truncated_preview
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&call.arguments)
+            {
+                render_json_value_box("参数", &val, box_w)
+            } else {
+                crate::markdown::render_tool_code_box(
+                    "参数",
+                    &["json"],
+                    &call.arguments,
+                    box_w,
+                    MAX_TOOL_DETAIL_LINES,
+                )
+            };
+            lines.extend(hanging(box_lines, None));
+            if truncated_preview {
+                truncated_notice = Some(format!(
+                    "…（参数预览已截断：显示 {} / {} B）",
+                    call.arguments.len(),
+                    call.arguments_bytes
+                ));
+            }
+        }
+    }
     let mut detail = |text: &str| {
         lines.extend(hanging(
             body(text, width.saturating_sub(2), role_style(Role::DimMeta)),
             None,
         ));
     };
+    if let Some(notice) = truncated_notice.as_deref() {
+        detail(notice);
+    }
     for (action, target) in &call.changes {
         detail(&format!("{action} {target}"));
     }
@@ -641,12 +1245,15 @@ fn subcall_lines(call: &crate::app::Subcall, content_w: u16) -> Vec<Line<'static
     hanging(lines, None)
 }
 
-/// 工具行：`<工具名> <参数> · <状态>`。参数是单行 JSON，按留给它的宽度截断并以 `…` 结尾，
-/// 工具名与状态完整保留；放不下一个字符时省略参数。
-fn tool_lines(
-    name: &str,
-    arguments: &str,
+/// 工具行：`<工具名> <参数或摘要> · <状态>`。参数或摘要按留给它的宽度截断并以 `…` 结尾，
+/// 工具名与状态完整保留；放不下一个字符时省略参数。展开态与失败行以 `▾ ` 开头。
+fn tool_heading_lines(
+    title: &str,
+    preview: &str,
+    preview_sep: &str,
     state: &ToolState,
+    spin: &'static str,
+    expanded: bool,
     content_w: u16,
 ) -> Vec<Line<'static>> {
     let dim = role_style(Role::DimMeta);
@@ -654,7 +1261,7 @@ fn tool_lines(
     let (marker, suffix) = match state {
         ToolState::Cancelled => (None, " · 已取消".to_owned()),
         ToolState::Deadline => (None, " · 已超时".to_owned()),
-        ToolState::Running => (None, " · 运行中".to_owned()),
+        ToolState::Running => (Some((spin, Role::DimMeta)), " · 运行中".to_owned()),
         ToolState::Unknown => (None, " · 观察结果未知".to_owned()),
         ToolState::Unavailable { outcome } => (None, format!(" · {outcome}；结果材料不可用")),
         ToolState::Ok { output_len } => (
@@ -666,45 +1273,50 @@ fn tool_lines(
             String::new(),
         ),
     };
-    // 失败行带展开指示 `▾ `，占两列。
-    let lead = match (state, marker) {
-        (ToolState::Failed { .. }, Some((symbol, _))) => 2 + display_width(symbol) + 1,
-        (_, Some((symbol, _))) => display_width(symbol) + 1,
-        (_, None) => 0,
+    let disclosed = expanded || matches!(state, ToolState::Failed { .. });
+    // 展开态与失败行带展开指示 `▾ `，占两列。
+    let lead = match (disclosed, marker) {
+        (true, Some((symbol, _))) => 2 + display_width(symbol) + 1,
+        (true, None) => 2,
+        (false, Some((symbol, _))) => display_width(symbol) + 1,
+        (false, None) => 0,
     };
-    let room = usize::from(content_w)
-        .saturating_sub(lead + display_width(name) + display_width(&suffix) + 1);
-    let shown_arguments = if arguments.is_empty() || room < 2 {
+    let room = usize::from(content_w).saturating_sub(
+        lead + display_width(title) + display_width(&suffix) + display_width(preview_sep),
+    );
+    let shown_preview = if preview.is_empty() || room < 2 {
         String::new()
-    } else if display_width(arguments) <= room {
-        format!(" {arguments}")
+    } else if display_width(preview) <= room {
+        format!("{preview_sep}{preview}")
     } else {
-        format!(" {}…", truncate_display(arguments, room - 1))
+        format!("{preview_sep}{}…", truncate_display(preview, room - 1))
     };
-    let summary = format!("{name}{shown_arguments}{suffix}");
-    match (state, marker) {
-        (ToolState::Failed { error, .. }, Some((symbol, role))) => {
-            let mut lines = tool_heading(
-                vec![
-                    Span::styled(symbol, role_style(role)),
-                    Span::styled(format!(" {summary}"), dim),
-                ],
-                content_w,
-            );
-            if let Some(error) = error {
-                lines.extend(hanging(body(error, content_w.saturating_sub(2), err), None));
-            }
-            lines
-        }
-        (_, Some((symbol, role))) => wrapping::wrap(
+    let summary = format!("{title}{shown_preview}{suffix}");
+    let mut lines = match (disclosed, marker) {
+        (true, Some((symbol, role))) => tool_heading(
+            vec![
+                Span::styled(symbol, role_style(role)),
+                Span::styled(format!(" {summary}"), dim),
+            ],
+            content_w,
+        ),
+        (true, None) => tool_heading(vec![Span::styled(summary, dim)], content_w),
+        (false, Some((symbol, role))) => wrapping::wrap(
             vec![
                 Span::styled(symbol, role_style(role)),
                 Span::styled(format!(" {summary}"), dim),
             ],
             usize::from(content_w),
         ),
-        (_, None) => body(&summary, content_w, dim),
+        (false, None) => body(&summary, content_w, dim),
+    };
+    if let ToolState::Failed {
+        error: Some(error), ..
+    } = state
+    {
+        lines.extend(hanging(body(error, content_w.saturating_sub(2), err), None));
     }
+    lines
 }
 
 /// 状态消息的显示文字，对话记录与 Dock 共用；结局消息在行首加结局符号。
@@ -750,13 +1362,14 @@ impl InputVisual {
             cursor: (0, 0),
         };
         let mut image_ordinal = 0usize;
+        let mut pasted_ordinal = 0usize;
         for (source_row, line) in input.lines.iter().enumerate() {
             visual.lines.push(String::new());
             let mut col = 0usize;
             let mut source_col = 0usize;
-            for part in line {
-                match part {
-                    lattice_local::UserInputPart::Text { text } => {
+            for item in line {
+                match item {
+                    crate::input::InputItem::Text(text) => {
                         for ch in text.chars() {
                             let cells = UnicodeWidthChar::width(ch).unwrap_or(0);
                             if col > 0 && col.saturating_add(cells) > width {
@@ -769,26 +1382,32 @@ impl InputVisual {
                             source_col = source_col.saturating_add(1);
                         }
                     }
-                    lattice_local::UserInputPart::Image { image } => {
+                    crate::input::InputItem::Image(image) => {
                         image_ordinal = image_ordinal.saturating_add(1);
                         let ordinal = std::num::NonZeroUsize::new(image_ordinal)
                             .expect("图片序号从 1 开始递增，必定非零");
                         let marker = lattice_local::format_image_marker(ordinal, &image.meta);
-                        let marker_cells = display_width(&marker);
-                        if col > 0 && col.saturating_add(marker_cells) > width {
-                            visual.lines.push(String::new());
-                            col = 0;
-                        }
-                        visual.record((source_row, source_col), col, input.cursor);
-                        for ch in marker.chars() {
-                            let cells = UnicodeWidthChar::width(ch).unwrap_or(0);
-                            if col > 0 && col.saturating_add(cells) > width {
-                                visual.lines.push(String::new());
-                                col = 0;
-                            }
-                            visual.lines.last_mut().expect("当前视觉行").push(ch);
-                            col = col.saturating_add(cells);
-                        }
+                        visual.push_atomic_marker(
+                            &marker,
+                            (source_row, source_col),
+                            &mut col,
+                            width,
+                            input.cursor,
+                        );
+                        source_col = source_col.saturating_add(1);
+                    }
+                    crate::input::InputItem::Pasted(text) => {
+                        pasted_ordinal = pasted_ordinal.saturating_add(1);
+                        let ordinal = std::num::NonZeroUsize::new(pasted_ordinal)
+                            .expect("折叠粘贴序号从 1 开始递增，必定非零");
+                        let marker = crate::input::format_pasted_marker(ordinal, text);
+                        visual.push_atomic_marker(
+                            &marker,
+                            (source_row, source_col),
+                            &mut col,
+                            width,
+                            input.cursor,
+                        );
                         source_col = source_col.saturating_add(1);
                     }
                 }
@@ -801,6 +1420,31 @@ impl InputVisual {
             visual.record((source_row, source_col), col, input.cursor);
         }
         visual
+    }
+
+    fn push_atomic_marker(
+        &mut self,
+        marker: &str,
+        source: (usize, usize),
+        col: &mut usize,
+        width: usize,
+        cursor: (usize, usize),
+    ) {
+        let marker_cells = display_width(marker);
+        if *col > 0 && col.saturating_add(marker_cells) > width {
+            self.lines.push(String::new());
+            *col = 0;
+        }
+        self.record(source, *col, cursor);
+        for ch in marker.chars() {
+            let cells = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if *col > 0 && col.saturating_add(cells) > width {
+                self.lines.push(String::new());
+                *col = 0;
+            }
+            self.lines.last_mut().expect("当前视觉行").push(ch);
+            *col = col.saturating_add(cells);
+        }
     }
 
     fn record(&mut self, source: (usize, usize), col: usize, cursor: (usize, usize)) {
@@ -881,12 +1525,13 @@ fn joined_width<'a>(parts: impl Iterator<Item = &'a str>) -> usize {
         .saturating_add(parts.len().saturating_sub(1).saturating_mul(3))
 }
 
-/// statusline 的运行状态字段：三字状态，运行中的状态后接已运行秒数。
+/// statusline 的运行状态字段：三字状态，运行中的状态带节流动态指示与已运行秒数。
 fn activity_text(app: &App) -> String {
     let activity = app.activity();
     let label = match activity {
         Activity::Ready => "已就绪",
         Activity::Waiting => "等待中",
+        Activity::Thinking => "思考中",
         Activity::Generating => "生成中",
         Activity::Calling => "调用中",
         Activity::Retrying => "重试中",
@@ -894,8 +1539,9 @@ fn activity_text(app: &App) -> String {
         Activity::Offline => "已离线",
     };
     match (activity, app.elapsed_secs) {
-        (Activity::Ready | Activity::Offline, _) | (_, None) => label.into(),
-        (_, Some(secs)) => format!("{label} {secs}s"),
+        (Activity::Ready | Activity::Offline, _) => label.into(),
+        (_, None) => format!("{} {label}", spinner(app)),
+        (_, Some(secs)) => format!("{} {label} {secs}s", spinner(app)),
     }
 }
 
@@ -903,9 +1549,11 @@ fn activity_text(app: &App) -> String {
 fn activity_style(activity: Activity) -> Style {
     let palette = crate::theme::palette();
     let color = match activity {
-        Activity::Waiting | Activity::Generating | Activity::Calling | Activity::Retrying => {
-            palette.status_running
-        }
+        Activity::Waiting
+        | Activity::Thinking
+        | Activity::Generating
+        | Activity::Calling
+        | Activity::Retrying => palette.status_running,
         Activity::Cancelling => palette.status_cancel,
         Activity::Ready | Activity::Offline => palette.status_fg,
     };
@@ -915,6 +1563,11 @@ fn activity_style(activity: Activity) -> Style {
 fn ctrl_c_visible(app: &App) -> bool {
     app.last_ctrl_c
         .is_some_and(|then| then.elapsed() <= CTRL_C_WINDOW)
+}
+
+fn copy_notice_text(app: &App) -> Option<&'static str> {
+    app.copy_notice
+        .and_then(|(label, then)| (then.elapsed() <= CTRL_C_WINDOW).then_some(label))
 }
 
 fn display_width(text: &str) -> usize {
@@ -1125,7 +1778,7 @@ mod tests {
                 let mut app = test_app();
                 app.input.set_text("draft");
                 match top {
-                    "panel" => app.dock.open_panel(Panel::Help(vec![
+                    "panel" => app.dock.open_panel(Panel::help(vec![
                         "/help  显示本帮助".into(),
                         "Enter  提交".into(),
                     ])),
@@ -1250,5 +1903,237 @@ mod tests {
             &["前缀 [IMAGE 1 · png · 2".to_owned(), "KiB]".to_owned()],
             "普通空格的分词断行规则应保持不变：{lines:#?}"
         );
+    }
+
+    #[test]
+    fn completion_candidates_align_with_input_column_zero_and_omit_count_label()
+    -> anyhow::Result<()> {
+        let mut app = test_app();
+        app.banner = None;
+        app.input.set_text("/");
+        app.completion.sync(&app.input);
+
+        let row_text = |buf: &ratatui::buffer::Buffer, y: u16| -> String {
+            let mut out = String::new();
+            let mut x = 0u16;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                out.push_str(sym);
+                x = x.saturating_add(u16::try_from(sym.width().max(1)).unwrap_or(1));
+            }
+            out
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 12))?;
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        let buf = terminal.backend().buffer();
+
+        // transcript 为空（shown = 0），Dock 从 y = 0 起绘：y = 0 空行，y = 1 标题线，y = 2 输入行 `/`，y = 3 首条候选 `/model`。
+        let title_row = row_text(buf, 1);
+        assert!(
+            title_row.starts_with("── SLASH "),
+            "输入 slash 命令时标题线左侧应由 USER 切换为 SLASH：{title_row}"
+        );
+        assert!(
+            title_row.contains("Tab 补全 · Esc 收起"),
+            "标题线应保留快捷键提示：{title_row}"
+        );
+        assert!(
+            !title_row.contains("候选"),
+            "标题线不应显示候选计数：{title_row}"
+        );
+
+        assert_eq!(buf[(0, 2)].symbol(), "/", "输入行 `/` 在第 0 列");
+        assert_eq!(
+            buf[(0, 3)].symbol(),
+            "/",
+            "首条候选 `/model` 的 `/` 必须与输入行第 0 列垂直对齐"
+        );
+        let first_cand: String = (0..6).map(|x| buf[(x, 3)].symbol()).collect();
+        assert_eq!(first_cand, "/model");
+        assert_eq!(
+            buf[(0, 3)].fg,
+            crate::theme::palette().user,
+            "选中候选命令名应使用 User 角色色高亮"
+        );
+        assert!(
+            buf[(0, 3)]
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD),
+            "选中候选命令名应加粗"
+        );
+        let desc_col_all = row_text(buf, 3)
+            .find("修改当前会话的模型")
+            .expect("含命令说明");
+
+        let second_cand: String = (0..7).map(|x| buf[(x, 4)].symbol()).collect();
+        assert_eq!(second_cand, "/effort");
+        assert_eq!(
+            buf[(0, 4)].fg,
+            crate::theme::palette().dim,
+            "未选中候选应使用 DimMeta 角色色"
+        );
+
+        // 继续输入 `/m` 筛选后，说明列保持固定列位不跳动。
+        app.input.insert_char('m');
+        app.completion.sync(&app.input);
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        let filtered_buf = terminal.backend().buffer();
+        assert_eq!(filtered_buf[(0, 3)].symbol(), "/");
+        assert_eq!(
+            row_text(filtered_buf, 3).find("修改当前会话的模型"),
+            Some(desc_col_all),
+            "筛选后命令说明列应保持对齐不左右跳动"
+        );
+
+        // 输入不匹配任何本地 slash 命令的内容（如普通路径 `/etc/hosts`）时，标题切回 `── USER`。
+        app.input.set_text("/etc/hosts");
+        app.completion.sync(&app.input);
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        assert!(
+            row_text(terminal.backend().buffer(), 1).starts_with("── USER "),
+            "文件路径等非 slash 命令输入应恢复 USER 标题"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expanded_reasoning_is_bounded_and_separates_multiline_from_reply() {
+        let mut app = test_app();
+        app.banner = None;
+        let huge = (1..=600)
+            .map(|i| format!("思考第 {i} 行"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.blocks.push(Block::Reasoning {
+            text: huge.clone(),
+            live: false,
+        });
+        app.blocks.push(Block::Assistant("正文回答".into()));
+
+        // 折叠态为单行摘要，紧接正文不额外插空行。
+        let collapsed: Vec<String> = transcript_lines(&app, 80)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(collapsed.len(), 2, "{collapsed:#?}");
+        assert!(collapsed[0].starts_with("▸ 思考 · 600 行 · 思考第 1 行"));
+        assert_eq!(collapsed[1], "正文回答");
+
+        // 展开态受 400 视觉行上限保护，并与后续正文之间留 1 空行分隔。
+        app.toggle_all_reasoning();
+        let expanded: Vec<String> = transcript_lines(&app, 80)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(
+            expanded.len(),
+            1 + MAX_EXPANDED_REASONING_LINES + 1 + 1 + 1,
+            "1 标题 + 400 思考行 + 1 截断提示 + 1 空行 + 1 正文"
+        );
+        assert!(expanded[0].starts_with("▾ 思考 · 600 行"));
+        assert!(
+            expanded[1 + MAX_EXPANDED_REASONING_LINES].contains("仅显示前 400 行"),
+            "{}",
+            expanded[1 + MAX_EXPANDED_REASONING_LINES]
+        );
+        assert!(expanded[1 + MAX_EXPANDED_REASONING_LINES + 1].is_empty());
+        assert_eq!(expanded.last().map(String::as_str), Some("正文回答"));
+
+        // 极窄终端宽度（含 0..=6）渲染折叠/流式/展开思考块均不 panic。
+        for width in [0u16, 1, 2, 3, 4, 5, 6, 12] {
+            let _ = reasoning_lines(&huge, false, false, "⠋", width);
+            let _ = reasoning_lines(&huge, true, false, "⠋", width);
+            let _ = reasoning_lines(&huge, true, true, "⠋", width);
+            let _ = reasoning_lines(&huge, false, true, "⠋", width);
+        }
+    }
+
+    #[test]
+    fn tool_detail_rendering_highlights_starlark_caps_lines_and_handles_tiny_widths() {
+        let script = "# 注释行\n".to_owned()
+            + &(1..=260)
+                .map(|i| format!("x_{i} = \"值_{i}\""))
+                .collect::<Vec<_>>()
+                .join("\n");
+        let args_val = serde_json::json!({ "script": script });
+        let out = crate::app::ToolOutput::Json(serde_json::json!({
+            "printed": (1..=240).map(|i| format!("out-{i}")).collect::<Vec<_>>().join("\n"),
+            "value": { "ok": true, "count": 260 },
+        }));
+        let subcall = crate::app::Subcall {
+            name: "dev.fs.read".into(),
+            arguments: r#"{"path":"very_long"#.into(),
+            arguments_bytes: 2048,
+            state: ToolState::Ok { output_len: 99 },
+            changes: vec![],
+            incomplete: None,
+        };
+
+        let mut app = test_app();
+        app.banner = None;
+        app.blocks.push(Block::Tool {
+            id: "inv-1".into(),
+            name: "act".into(),
+            arguments: args_val.to_string(),
+            arguments_value: Some(args_val),
+            state: ToolState::Ok { output_len: 4096 },
+            output: Some(out),
+            subcalls: vec![subcall],
+        });
+        app.blocks.push(Block::Assistant("后续正文".into()));
+
+        // 折叠态用首条非注释 Starlark 语句替代转义 JSON，不额外插空行。
+        let collapsed: Vec<String> = transcript_lines(&app, 100)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(collapsed.len(), 3, "{collapsed:#?}");
+        assert!(
+            collapsed[0].contains(r#"✓ act · 261 行 · x_1 = "值_1" · 4096 B"#),
+            "{}",
+            collapsed[0]
+        );
+        assert!(
+            !collapsed[0].contains(r#"{"script""#),
+            "折叠态不得再显示原始转义 script JSON：{}",
+            collapsed[0]
+        );
+        assert_eq!(collapsed[2], "后续正文");
+
+        // 展开态带语法高亮、200 行上限保护、截断子调用参数提示，以及与后续正文之间的空行分隔。
+        app.toggle_all_tools();
+        let expanded_lines = transcript_lines(&app, 100);
+        let expanded: Vec<String> = expanded_lines.iter().map(ToString::to_string).collect();
+        assert!(
+            expanded[0].starts_with("▾ ✓ act · 261 行 · 4096 B"),
+            "{expanded:#?}"
+        );
+        assert!(expanded.iter().any(|l| l.contains("┌ starlark")));
+        assert!(expanded.iter().any(|l| l.contains("仅显示前 200 行")));
+        assert!(expanded.iter().any(|l| l.contains("┌ 输出")));
+        assert!(expanded.iter().any(|l| l.contains("┌ 返回值")));
+        assert!(
+            expanded
+                .iter()
+                .any(|l| l.contains("参数预览已截断：显示 18 / 2048 B"))
+        );
+        let reply_idx = expanded.iter().position(|l| l == "后续正文").unwrap();
+        assert!(
+            expanded[reply_idx - 1].is_empty(),
+            "展开工具块与后续正文之间应留一空行分隔"
+        );
+        // Starlark 脚本中的字符串字面量应命中 syntect 语法高亮（非纯默认前景）。
+        let highlighted = expanded_lines.iter().any(|line| {
+            line.spans.iter().any(|span| {
+                span.content.contains("值_1") && matches!(span.style.fg, Some(Color::Rgb(_, _, _)))
+            })
+        });
+        assert!(highlighted, "展开的 Starlark 脚本应带语法高亮配色");
+
+        // 极窄终端宽度（含 0..=8）均不 panic。
+        for width in [0u16, 1, 2, 3, 4, 5, 6, 8, 16] {
+            let _ = transcript_lines(&app, width);
+        }
     }
 }

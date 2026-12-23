@@ -12,7 +12,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use lattice_local::{ImageRef, PrivateDirectory};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(1);
@@ -59,6 +59,20 @@ impl Backend {
         match self {
             Self::Wayland => WAYLAND_TEXT_TYPES,
             Self::X11 => X11_TEXT_TYPES,
+        }
+    }
+
+    pub(crate) fn copy_program(self) -> &'static str {
+        match self {
+            Self::Wayland => "wl-copy",
+            Self::X11 => "xclip",
+        }
+    }
+
+    fn copy_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Wayland => &["--type", "text/plain;charset=utf-8"],
+            Self::X11 => &["-selection", "clipboard", "-i"],
         }
     }
 }
@@ -227,6 +241,147 @@ async fn run_command(
         Err(_) => {
             let _ = child.kill().await;
             Err(ClipboardError::Failed(format!("{name} 读取超时")))
+        }
+    }
+}
+
+pub(crate) const MAX_OSC52_BYTES: usize = 1_048_576;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopyOutcome {
+    /// 已由本机 `wl-copy` 或 `xclip` 确认写入系统剪贴板（不发 OSC 52）。
+    SystemClipboard,
+    /// 通过终端单向 OSC 52 序列发送复制（携带已编码序列）。
+    Osc52(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopyError {
+    Missing(Backend),
+    TooLargeWithoutSession,
+    Failed(String),
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[usize::from(b0 >> 2)] as char);
+        out.push(TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[usize::from(b2 & 0x3f)] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// 生成 OSC 52 终端剪贴板序列（超过 1 MiB 或为空时不生成）。
+pub(crate) fn encode_osc52(text: &str) -> Option<String> {
+    if text.is_empty() || text.len() > MAX_OSC52_BYTES {
+        return None;
+    }
+    Some(format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes())))
+}
+
+/// 写入系统剪贴板：图形会话下调用 `wl-copy` 或 `xclip`；
+/// 只要文本不超过 OSC 52 上限（1 MiB），无图形会话或系统剪贴板命令失败时均降级为 `Osc52Only`，
+/// 仅在超过 1 MiB 且系统剪贴板亦不可用时报错。
+fn is_ssh_session() -> bool {
+    std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+}
+
+/// 按需单路复制：
+/// - 本机图形会话（无 `SSH_TTY` / `SSH_CONNECTION` 且存在 `WAYLAND_DISPLAY` 或 `DISPLAY`）：
+///   先调 `wl-copy` / `xclip`，成功即返回 `SystemClipboard`（不发 OSC 52）；失败或未安装时若 ≤ 1 MiB 则退回 `Osc52`。
+/// - 无图形会话或 SSH 远程会话：直接返回 `Osc52`（≤ 1 MiB），不触碰远端显示服务。
+pub(crate) async fn write_system(text: String) -> Result<CopyOutcome, CopyError> {
+    let target = (!is_ssh_session())
+        .then(detect)
+        .flatten()
+        .map(|b| (b, PathBuf::from(b.copy_program())));
+    write_with_backend(target, &text, COMMAND_TIMEOUT).await
+}
+
+async fn write_with_backend(
+    target: Option<(Backend, PathBuf)>,
+    text: &str,
+    timeout: Duration,
+) -> Result<CopyOutcome, CopyError> {
+    match target {
+        Some((backend, program)) => match write(backend, &program, text, timeout).await {
+            Ok(()) => Ok(CopyOutcome::SystemClipboard),
+            Err(err) => encode_osc52(text).map(CopyOutcome::Osc52).ok_or(err),
+        },
+        None => encode_osc52(text)
+            .map(CopyOutcome::Osc52)
+            .ok_or(CopyError::TooLargeWithoutSession),
+    }
+}
+
+pub(crate) async fn write(
+    backend: Backend,
+    program: &Path,
+    text: &str,
+    timeout: Duration,
+) -> Result<(), CopyError> {
+    let name = program
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_else(|| backend.copy_program());
+    // `wl-copy` 与 `xclip` 会派生后台选区驻留进程；stdout/stderr 必须置为 null，
+    // 否则管道写端被驻留子进程继承会导致读取永远不返回。
+    let mut child = match Command::new(program)
+        .args(backend.copy_args())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CopyError::Missing(backend));
+        }
+        Err(err) => {
+            return Err(CopyError::Failed(format!("启动 {name} 失败：{err}")));
+        }
+    };
+
+    let mut stdin = child.stdin.take().expect("已将 stdin 设为管道");
+    let outcome = tokio::time::timeout(timeout, async {
+        let write_res = stdin.write_all(text.as_bytes()).await;
+        drop(stdin);
+        let wait_res = child.wait().await;
+        (write_res, wait_res)
+    })
+    .await;
+
+    match outcome {
+        Ok((Ok(()), Ok(status))) if status.success() => Ok(()),
+        Ok((_, Ok(status))) => {
+            let code = match status.code() {
+                Some(code) => format!("退出码 {code}"),
+                None => "被信号终止".into(),
+            };
+            Err(CopyError::Failed(format!("{name} 执行失败（{code}）")))
+        }
+        Ok((Err(err), _)) | Ok((_, Err(err))) => {
+            let _ = child.kill().await;
+            Err(CopyError::Failed(format!("写入 {name} 失败：{err}")))
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            Err(CopyError::Failed(format!("{name} 写入超时")))
         }
     }
 }
@@ -519,5 +674,116 @@ exit 2"#,
 
         drop(staging);
         assert!(!staging_dir.exists(), "丢弃 Staging 后暂存目录应被删除");
+    }
+
+    #[tokio::test]
+    async fn write_sends_utf8_stdin_without_hanging_on_background_owner_and_encodes_osc52() {
+        assert_eq!(encode_osc52(""), None);
+        assert_eq!(
+            encode_osc52("fn main() {}\n").as_deref(),
+            Some("\x1b]52;c;Zm4gbWFpbigpIHt9Cg==\x07")
+        );
+        assert_eq!(encode_osc52("中文"), Some("\x1b]52;c;5Lit5paH\x07".into()));
+        assert_eq!(encode_osc52(&"x".repeat(MAX_OSC52_BYTES + 1)), None);
+
+        let dir = tempfile::tempdir().expect("创建剪贴板写入测试目录");
+        let captured_wl = dir.path().join("wl.txt");
+        let wl_copy = write_script(
+            dir.path(),
+            "wl-copy",
+            &format!(
+                r#"if [ "$*" != "--type text/plain;charset=utf-8" ]; then exit 2; fi
+cat > '{}'
+(sleep 10) &
+exit 0"#,
+                captured_wl.display()
+            ),
+        );
+        let started = Instant::now();
+        write(
+            Backend::Wayland,
+            &wl_copy,
+            "fn load() {\n\tprintln!(\"ok\");\n}",
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("Wayland 写入应成功且不被后台选区守护进程阻塞");
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "后台选区守护进程不应阻塞等待：{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&captured_wl).unwrap(),
+            "fn load() {\n\tprintln!(\"ok\");\n}"
+        );
+
+        let captured_x11 = dir.path().join("x11.txt");
+        let xclip = write_script(
+            dir.path(),
+            "xclip",
+            &format!(
+                r#"if [ "$*" != "-selection clipboard -i" ]; then exit 2; fi
+cat > '{}'
+(sleep 10) &
+exit 0"#,
+                captured_x11.display()
+            ),
+        );
+        write(
+            Backend::X11,
+            &xclip,
+            "x11 clean copy",
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("X11 写入应成功");
+        assert_eq!(
+            std::fs::read_to_string(&captured_x11).unwrap(),
+            "x11 clean copy"
+        );
+
+        let missing = dir.path().join("no-such-wl-copy");
+        assert_eq!(
+            write(Backend::Wayland, &missing, "text", Duration::from_secs(1)).await,
+            Err(CopyError::Missing(Backend::Wayland))
+        );
+        // 本机工具成功时返回 SystemClipboard（不生成 OSC 52）；≤ 1 MiB 工具缺失或无本地会话时返回 Osc52。
+        assert_eq!(
+            write_with_backend(
+                Some((Backend::Wayland, wl_copy)),
+                "short",
+                Duration::from_secs(1),
+            )
+            .await,
+            Ok(CopyOutcome::SystemClipboard)
+        );
+        assert_eq!(
+            write_with_backend(
+                Some((Backend::Wayland, missing.clone())),
+                "short",
+                Duration::from_secs(1),
+            )
+            .await,
+            Ok(CopyOutcome::Osc52(encode_osc52("short").unwrap()))
+        );
+        assert_eq!(
+            write_with_backend(None, "short", Duration::from_secs(1)).await,
+            Ok(CopyOutcome::Osc52(encode_osc52("short").unwrap()))
+        );
+        let huge = "x".repeat(MAX_OSC52_BYTES + 1);
+        assert_eq!(
+            write_with_backend(
+                Some((Backend::Wayland, missing)),
+                &huge,
+                Duration::from_secs(1)
+            )
+            .await,
+            Err(CopyError::Missing(Backend::Wayland))
+        );
+        assert_eq!(
+            write_with_backend(None, &huge, Duration::from_secs(1)).await,
+            Err(CopyError::TooLargeWithoutSession)
+        );
     }
 }
