@@ -22,14 +22,22 @@ pub(crate) enum EditorTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EditorError {
     InvalidCommand,
-    MissingProgram(String),
+    MissingProgram {
+        program: String,
+        /// 指定这个程序的环境变量；默认的 `vi` 与 `nano` 都找不到时为空。
+        variable: Option<&'static str>,
+    },
     Aborted(String),
     Io(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EditorCommand {
-    Explicit { program: String, args: Vec<String> },
+    Explicit {
+        variable: &'static str,
+        program: String,
+        args: Vec<String>,
+    },
     DefaultFallback,
 }
 
@@ -149,7 +157,10 @@ pub(crate) fn resolve_command(
     visual: Option<&OsStr>,
     editor: Option<&OsStr>,
 ) -> Result<EditorCommand, EditorError> {
-    for candidate in [visual, editor].into_iter().flatten() {
+    for (variable, candidate) in [("VISUAL", visual), ("EDITOR", editor)] {
+        let Some(candidate) = candidate else {
+            continue;
+        };
         let raw = candidate.to_str().ok_or(EditorError::InvalidCommand)?;
         if raw.trim().is_empty() {
             continue;
@@ -160,6 +171,7 @@ pub(crate) fn resolve_command(
         }
         let program = words.remove(0);
         return Ok(EditorCommand::Explicit {
+            variable,
             program,
             args: words,
         });
@@ -247,18 +259,18 @@ pub(crate) async fn run_command(
     let file_path = dir.path().join(file_name);
 
     let status = match &command {
-        EditorCommand::Explicit { program, args } => {
-            spawn_editor(program, args, &file_path, inherit_stdio).await?
-        }
+        EditorCommand::Explicit {
+            variable,
+            program,
+            args,
+        } => spawn_editor(Some(variable), program, args, &file_path, inherit_stdio).await?,
         EditorCommand::DefaultFallback => {
-            match spawn_editor("vi", &[], &file_path, inherit_stdio).await {
-                Err(EditorError::MissingProgram(_)) => {
-                    spawn_editor("nano", &[], &file_path, inherit_stdio)
+            match spawn_editor(None, "vi", &[], &file_path, inherit_stdio).await {
+                Err(missing @ EditorError::MissingProgram { .. }) => {
+                    spawn_editor(None, "nano", &[], &file_path, inherit_stdio)
                         .await
                         .map_err(|err| match err {
-                            EditorError::MissingProgram(_) => {
-                                EditorError::MissingProgram("vi".into())
-                            }
+                            EditorError::MissingProgram { .. } => missing,
                             other => other,
                         })?
                 }
@@ -281,6 +293,7 @@ pub(crate) async fn run_command(
 }
 
 async fn spawn_editor(
+    variable: Option<&'static str>,
     program: &str,
     args: &[String],
     file_path: &Path,
@@ -300,7 +313,10 @@ async fn spawn_editor(
     match cmd.status().await {
         Ok(status) => Ok(status),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            Err(EditorError::MissingProgram(program.to_owned()))
+            Err(EditorError::MissingProgram {
+                program: program.to_owned(),
+                variable,
+            })
         }
         Err(err) => Err(EditorError::Io(err.to_string())),
     }
@@ -350,6 +366,7 @@ mod tests {
         assert_eq!(
             resolve_command(Some(OsStr::new("code --wait -n")), Some(OsStr::new("nvim"))),
             Ok(EditorCommand::Explicit {
+                variable: "VISUAL",
                 program: "code".into(),
                 args: vec!["--wait".into(), "-n".into()],
             })
@@ -360,6 +377,7 @@ mod tests {
                 Some(OsStr::new("'/opt/my editor/bin/ed' \"--title=a b\""))
             ),
             Ok(EditorCommand::Explicit {
+                variable: "EDITOR",
                 program: "/opt/my editor/bin/ed".into(),
                 args: vec!["--title=a b".into()],
             })
@@ -433,6 +451,7 @@ printf 'modes=%s/%s\n' "$dir_mode" "$mode" >> "$1""#,
             base.path(),
             "initial\n".into(),
             EditorCommand::Explicit {
+                variable: "VISUAL",
                 program: ok_script.to_str().unwrap().into(),
                 args: vec![],
             },
@@ -456,6 +475,7 @@ printf 'modes=%s/%s\n' "$dir_mode" "$mode" >> "$1""#,
             base.path(),
             "keep\n".into(),
             EditorCommand::Explicit {
+                variable: "VISUAL",
                 program: abort_script.to_str().unwrap().into(),
                 args: vec![],
             },
@@ -464,17 +484,26 @@ printf 'modes=%s/%s\n' "$dir_mode" "$mode" >> "$1""#,
         .await;
         assert_eq!(aborted, Err(EditorError::Aborted("退出码 1".into())));
 
-        // 可执行文件不存在返回 MissingProgram。
+        // 可执行文件不存在返回 MissingProgram，并带上指定它的环境变量。
+        let no_such_editor = base.path().join("no-such-editor");
+        let program = no_such_editor.to_str().unwrap().to_owned();
         let missing = run_command(
             base.path(),
             "keep\n".into(),
             EditorCommand::Explicit {
-                program: base.path().join("no-such-editor").to_str().unwrap().into(),
+                variable: "VISUAL",
+                program: program.clone(),
                 args: vec![],
             },
             false,
         )
         .await;
-        assert!(matches!(missing, Err(EditorError::MissingProgram(_))));
+        assert_eq!(
+            missing,
+            Err(EditorError::MissingProgram {
+                program,
+                variable: Some("VISUAL"),
+            })
+        );
     }
 }

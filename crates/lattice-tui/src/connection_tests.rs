@@ -2358,10 +2358,24 @@ fn external_editor_statuses_follow_hig_line_order_and_levels() {
             ],
         ),
         (
-            EditorError::MissingProgram("nvim".into()),
+            EditorError::MissingProgram {
+                program: "nvim".into(),
+                variable: Some("VISUAL"),
+            },
             NoticeLevel::Warn,
             &[
-                "警告：未找到外部编辑器 `nvim`，输入保持原样",
+                "警告：未找到 `VISUAL` 指定的编辑器 `nvim`，输入保持原样",
+                "请安装它，或修改环境变量 `VISUAL`",
+            ],
+        ),
+        (
+            EditorError::MissingProgram {
+                program: "vi".into(),
+                variable: None,
+            },
+            NoticeLevel::Warn,
+            &[
+                "警告：未找到外部编辑器 `vi`，输入保持原样",
                 "请安装对应编辑器，或设置环境变量 `VISUAL` 或 `EDITOR`",
             ],
         ),

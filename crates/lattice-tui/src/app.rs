@@ -40,6 +40,7 @@ use lattice_local::{
 use lattice_local::{Effort, ModelCandidateQuery, ModelRef, UsageSummary};
 #[cfg(test)]
 use lattice_local::{ModelId, ProviderId};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::Instant;
 
 const FRAME: Duration = Duration::from_millis(33);
@@ -2514,6 +2515,12 @@ impl LoopIo for TerminalIo<'_> {
             Ok(command) => command,
             Err(err) => return Ok(std::future::ready(Err(err)).boxed()),
         };
+        // 编辑器与 TUI 同在终端的前台进程组：退出 raw 模式后，Ctrl+C 会把 SIGINT 同时发给两者。
+        // 先接管它，只让编辑器命令结束；tokio 接管后直到进程退出都不恢复默认动作。
+        if let Err(err) = signal(SignalKind::interrupt()) {
+            let err = crate::editor::EditorError::Io(err.to_string());
+            return Ok(std::future::ready(Err(err)).boxed());
+        }
         // 先释放 `EventStream` 并排空 crossterm 内部唤醒管道，确保后台读线程已让出终端再拉起编辑器。
         self.events = None;
         let _ = crossterm::event::poll(Duration::from_millis(20));
@@ -3106,7 +3113,10 @@ mod tests {
                 .stdin
                 .take()
                 .unwrap()
-                .write_all(b"#!/bin/sh\nprintf 'from-pty-editor\\n' >> \"$1\"\n")
+                // 终端的 Ctrl+C 会把 SIGINT 同时发给编辑器与 TUI；脚本替它发给 TUI。
+                .write_all(
+                    b"#!/bin/sh\nkill -INT \"$PPID\"\nprintf 'from-pty-editor\\n' >> \"$1\"\n",
+                )
                 .unwrap();
             assert!(child.wait().unwrap().success());
             std::fs::set_permissions(&editor_path, std::fs::Permissions::from_mode(0o755)).unwrap();
