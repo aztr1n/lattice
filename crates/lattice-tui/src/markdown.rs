@@ -80,10 +80,18 @@ fn source_element(source: &str, range: std::ops::Range<usize>) -> Option<SourceE
     })
 }
 
-/// 正文只由原文与宽度决定；一次完整投影结束即回收不再使用的版本。
+/// 渲染结果只由内容种类、宽度与原文决定；一次完整投影结束即回收不再使用的版本。
 #[derive(Default)]
 pub(crate) struct RenderCache {
-    entries: std::collections::HashMap<u16, std::collections::HashMap<String, CachedBody>>,
+    entries:
+        std::collections::HashMap<(Content, usize), std::collections::HashMap<String, CachedBody>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Content {
+    Markdown,
+    /// 工具详情框的标签与按顺序尝试的语法。
+    ToolBox(&'static str, &'static [&'static str]),
 }
 
 struct CachedBody {
@@ -93,12 +101,41 @@ struct CachedBody {
 
 impl RenderCache {
     pub(crate) fn render(&mut self, source: &str, width: u16) -> std::rc::Rc<Vec<RenderedLine>> {
-        let entries = self.entries.entry(width).or_default();
+        self.cached(Content::Markdown, usize::from(width), source, || {
+            render(source, width)
+        })
+    }
+
+    /// 渲染工具详情中的脚本、参数或结果框。语法高亮较慢，不能随每帧重做。
+    pub(crate) fn tool_code_box(
+        &mut self,
+        label: &'static str,
+        syntax_tokens: &'static [&'static str],
+        text: &str,
+        width: usize,
+    ) -> std::rc::Rc<Vec<RenderedLine>> {
+        self.cached(Content::ToolBox(label, syntax_tokens), width, text, || {
+            mapped(
+                render_tool_code_box(label, syntax_tokens, text, width),
+                None,
+            )
+            .collect()
+        })
+    }
+
+    fn cached(
+        &mut self,
+        content: Content,
+        width: usize,
+        source: &str,
+        render: impl FnOnce() -> Vec<RenderedLine>,
+    ) -> std::rc::Rc<Vec<RenderedLine>> {
+        let entries = self.entries.entry((content, width)).or_default();
         if let Some(entry) = entries.get_mut(source) {
             entry.used = true;
             return entry.lines.clone();
         }
-        let lines = std::rc::Rc::new(render(source, width));
+        let lines = std::rc::Rc::new(render());
         entries.insert(
             source.to_owned(),
             CachedBody {
@@ -870,14 +907,15 @@ fn code_theme(colors: &crate::theme::CodeColors) -> Theme {
     }
 }
 
+const MAX_TOOL_DETAIL_LINES: usize = 200;
+
 /// 渲染带可选语法高亮的有界代码块（供工具展开详情展示脚本、参数与结果使用）；
 /// `syntax_tokens` 按顺序尝试匹配语法，找不到时以正文色纯文本渲染。
-pub(crate) fn render_tool_code_box(
+fn render_tool_code_box(
     label: &str,
     syntax_tokens: &[&str],
     text: &str,
     width: usize,
-    max_lines: usize,
 ) -> Vec<Line<'static>> {
     if width == 0 {
         return Vec::new();
@@ -916,7 +954,7 @@ pub(crate) fn render_tool_code_box(
     } else {
         raw_lines.next()
     } {
-        if shown >= max_lines {
+        if shown >= MAX_TOOL_DETAIL_LINES {
             truncated = true;
             break;
         }
@@ -950,7 +988,7 @@ pub(crate) fn render_tool_code_box(
             wrap(spans, available)
         };
         for (index, mut line) in wrapped.into_iter().enumerate() {
-            if shown >= max_lines {
+            if shown >= MAX_TOOL_DETAIL_LINES {
                 truncated = true;
                 break;
             }
@@ -974,7 +1012,7 @@ pub(crate) fn render_tool_code_box(
         }
     }
     if truncated {
-        let notice = format!("…（仅显示前 {max_lines} 行）");
+        let notice = format!("…（仅显示前 {MAX_TOOL_DETAIL_LINES} 行）");
         let avail = width.saturating_sub(2);
         let mut clipped = String::new();
         let mut used = 0usize;

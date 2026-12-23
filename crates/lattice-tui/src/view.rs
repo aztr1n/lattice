@@ -10,6 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{Activity, App, Block, Status, ToolState};
 use crate::input::{CTRL_C_WINDOW, InputBuffer};
+use crate::markdown::RenderCache;
 use crate::wrapping;
 use lattice_local::{NoticeLevel, PublicTurnOutcome};
 
@@ -36,7 +37,6 @@ const CTRL_C_HINT: &str = "再按 Ctrl+C 退出";
 pub(crate) const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const LIVE_REASONING_PREVIEW_LINES: usize = 3;
 const MAX_EXPANDED_REASONING_LINES: usize = 400;
-const MAX_TOOL_DETAIL_LINES: usize = 200;
 
 fn spinner(app: &App) -> &'static str {
     SPINNER_FRAMES[app.spinner_frame % SPINNER_FRAMES.len()]
@@ -636,6 +636,7 @@ pub(crate) fn render_transcript(app: &App, content_w: u16) -> Transcript {
                 jump_rows.push(lines.len());
                 let expanded = app.is_tool_expanded(entry.id);
                 lines.extend(tool_block_lines(
+                    &mut cache,
                     name,
                     arguments,
                     arguments_value.as_ref(),
@@ -1005,28 +1006,38 @@ fn is_empty_json_args(value: &serde_json::Value) -> bool {
     value.is_null() || value.as_object().is_some_and(serde_json::Map::is_empty)
 }
 
-fn render_json_value_box(
-    label: &str,
+fn tool_box(
+    cache: &mut RenderCache,
+    label: &'static str,
+    syntax_tokens: &'static [&'static str],
+    text: &str,
+    width: usize,
+) -> Vec<Line<'static>> {
+    cache
+        .tool_code_box(label, syntax_tokens, text, width)
+        .iter()
+        .map(|row| row.line.clone())
+        .collect()
+}
+
+fn json_value_box(
+    cache: &mut RenderCache,
+    label: &'static str,
     value: &serde_json::Value,
     width: usize,
 ) -> Vec<Line<'static>> {
     if let Some(text) = value.as_str()
         && text.contains('\n')
     {
-        return crate::markdown::render_tool_code_box(
-            label,
-            &[],
-            text,
-            width,
-            MAX_TOOL_DETAIL_LINES,
-        );
+        return tool_box(cache, label, &[], text, width);
     }
     let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-    crate::markdown::render_tool_code_box(label, &["json"], &pretty, width, MAX_TOOL_DETAIL_LINES)
+    tool_box(cache, label, &["json"], &pretty, width)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn tool_block_lines(
+    cache: &mut RenderCache,
     name: &str,
     arguments: &str,
     arguments_value: Option<&serde_json::Value>,
@@ -1071,7 +1082,7 @@ fn tool_block_lines(
     );
     if !expanded {
         for call in subcalls {
-            lines.extend(subcall_lines(call, spin, false, content_w));
+            lines.extend(subcall_lines(cache, call, spin, false, content_w));
         }
         return lines;
     }
@@ -1084,13 +1095,7 @@ fn tool_block_lines(
         if let Some(script) = script {
             if !script.trim().is_empty() {
                 lines.extend(hanging(
-                    crate::markdown::render_tool_code_box(
-                        "starlark",
-                        &["starlark", "python"],
-                        script,
-                        detail_w,
-                        MAX_TOOL_DETAIL_LINES,
-                    ),
+                    tool_box(cache, "starlark", &["starlark", "python"], script, detail_w),
                     None,
                 ));
                 has_detail = true;
@@ -1098,17 +1103,11 @@ fn tool_block_lines(
         } else if let Some(val) = arguments_value
             && !is_empty_json_args(val)
         {
-            lines.extend(hanging(render_json_value_box("参数", val, detail_w), None));
+            lines.extend(hanging(json_value_box(cache, "参数", val, detail_w), None));
             has_detail = true;
         } else if !arguments.is_empty() && arguments != "{}" {
             lines.extend(hanging(
-                crate::markdown::render_tool_code_box(
-                    "参数",
-                    &["json"],
-                    arguments,
-                    detail_w,
-                    MAX_TOOL_DETAIL_LINES,
-                ),
+                tool_box(cache, "参数", &["json"], arguments, detail_w),
                 None,
             ));
             has_detail = true;
@@ -1117,7 +1116,7 @@ fn tool_block_lines(
 
     // 2. 子调用及其完整参数与外部效果
     for call in subcalls {
-        lines.extend(subcall_lines(call, spin, true, content_w));
+        lines.extend(subcall_lines(cache, call, spin, true, content_w));
         has_detail = true;
     }
 
@@ -1125,20 +1124,14 @@ fn tool_block_lines(
     if let Some((printed, ret)) = act_output(name, output) {
         if !printed.is_empty() && detail_w > 0 {
             lines.extend(hanging(
-                crate::markdown::render_tool_code_box(
-                    "输出",
-                    &[],
-                    printed,
-                    detail_w,
-                    MAX_TOOL_DETAIL_LINES,
-                ),
+                tool_box(cache, "输出", &[], printed, detail_w),
                 None,
             ));
             has_detail = true;
         }
         if !ret.is_null() && detail_w > 0 {
             lines.extend(hanging(
-                render_json_value_box("返回值", ret, detail_w),
+                json_value_box(cache, "返回值", ret, detail_w),
                 None,
             ));
             has_detail = true;
@@ -1152,7 +1145,7 @@ fn tool_block_lines(
         }
     } else if let Some(crate::app::ToolOutput::Json(val)) = output {
         if detail_w > 0 {
-            lines.extend(hanging(render_json_value_box("结果", val, detail_w), None));
+            lines.extend(hanging(json_value_box(cache, "结果", val, detail_w), None));
             has_detail = true;
         }
     } else if let Some(crate::app::ToolOutput::OutputTooLarge { byte_length }) = output {
@@ -1177,6 +1170,7 @@ fn tool_block_lines(
 }
 
 fn subcall_lines(
+    cache: &mut RenderCache,
     call: &crate::app::Subcall,
     spin: &'static str,
     expanded: bool,
@@ -1203,15 +1197,9 @@ fn subcall_lines(
             let box_lines = if !truncated_preview
                 && let Ok(val) = serde_json::from_str::<serde_json::Value>(&call.arguments)
             {
-                render_json_value_box("参数", &val, box_w)
+                json_value_box(cache, "参数", &val, box_w)
             } else {
-                crate::markdown::render_tool_code_box(
-                    "参数",
-                    &["json"],
-                    &call.arguments,
-                    box_w,
-                    MAX_TOOL_DETAIL_LINES,
-                )
+                tool_box(cache, "参数", &["json"], &call.arguments, box_w)
             };
             lines.extend(hanging(box_lines, None));
             if truncated_preview {
@@ -2130,6 +2118,20 @@ mod tests {
             })
         });
         assert!(highlighted, "展开的 Starlark 脚本应带语法高亮配色");
+
+        // 之后每帧复用已高亮的框：两次投影后仍是同一份，不随重绘重新高亮。
+        let highlighted_box = || {
+            let mut cache = app.markdown_cache.borrow_mut();
+            cache.tool_code_box("starlark", &["starlark", "python"], &script, 98)
+        };
+        let first = highlighted_box();
+        for _ in 0..2 {
+            let _ = transcript_lines(&app, 100);
+        }
+        assert!(
+            std::rc::Rc::ptr_eq(&first, &highlighted_box()),
+            "重绘应复用缓存中的工具详情框"
+        );
 
         // 极窄终端宽度（含 0..=8）均不 panic。
         for width in [0u16, 1, 2, 3, 4, 5, 6, 8, 16] {
