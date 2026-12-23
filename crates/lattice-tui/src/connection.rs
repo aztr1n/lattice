@@ -237,9 +237,9 @@ pub(crate) fn editor_failed_status(error: &EditorError) -> Status {
                 "警告：未找到外部编辑器 `{program}`，输入保持原样\n请安装对应编辑器，或设置环境变量 `VISUAL` 或 `EDITOR`"
             ),
         ),
-        EditorError::Aborted(reason) => status(
+        EditorError::Aborted => status(
             NoticeLevel::Warn,
-            format!("警告：外部编辑器未正常退出（{reason}），输入保持原样"),
+            "警告：外部编辑器未正常退出，输入保持原样".into(),
         ),
         EditorError::Io(detail) => status(
             NoticeLevel::Error,

@@ -24,6 +24,8 @@ tempfile       = { workspace = true }
 serde_json     = { workspace = true }
 # 启动时的终端问答：等待应答用 poll 限时。
 rustix         = { workspace = true, features = ["event"] }
+# 终端交给外部编辑器期间暂停 SIGINT 的默认动作，收回后恢复。
+signal-hook    = { workspace = true }
 
 [dev-dependencies]
 lattice-local = { workspace = true, features = ["test-utils"] }

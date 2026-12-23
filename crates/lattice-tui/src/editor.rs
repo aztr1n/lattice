@@ -27,7 +27,8 @@ pub(crate) enum EditorError {
         /// 指定这个程序的环境变量；默认的 `vi` 与 `nano` 都找不到时为空。
         variable: Option<&'static str>,
     },
-    Aborted(String),
+    /// 编辑器以非零退出码结束，或被信号终止。
+    Aborted,
     Io(String),
 }
 
@@ -280,11 +281,7 @@ pub(crate) async fn run_command(
     };
 
     if !status.success() {
-        let reason = match status.code() {
-            Some(code) => format!("退出码 {code}"),
-            None => "被信号终止".into(),
-        };
-        return Err(EditorError::Aborted(reason));
+        return Err(EditorError::Aborted);
     }
 
     let edited_bytes = std::fs::read(&file_path).map_err(|err| EditorError::Io(err.to_string()))?;
@@ -482,7 +479,7 @@ printf 'modes=%s/%s\n' "$dir_mode" "$mode" >> "$1""#,
             false,
         )
         .await;
-        assert_eq!(aborted, Err(EditorError::Aborted("退出码 1".into())));
+        assert_eq!(aborted, Err(EditorError::Aborted));
 
         // 可执行文件不存在返回 MissingProgram，并带上指定它的环境变量。
         let no_such_editor = base.path().join("no-such-editor");

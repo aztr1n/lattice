@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::TuiOptions;
@@ -40,7 +42,7 @@ use lattice_local::{
 use lattice_local::{Effort, ModelCandidateQuery, ModelRef, UsageSummary};
 #[cfg(test)]
 use lattice_local::{ModelId, ProviderId};
-use tokio::signal::unix::{SignalKind, signal};
+use signal_hook::consts::SIGINT;
 use tokio::time::Instant;
 
 const FRAME: Duration = Duration::from_millis(33);
@@ -2480,6 +2482,20 @@ struct TerminalIo<'a> {
     cleanup: &'a mut TerminalCleanup,
 }
 
+impl<'a> TerminalIo<'a> {
+    fn new(
+        terminal: ratatui::DefaultTerminal,
+        cleanup: &'a mut TerminalCleanup,
+    ) -> std::io::Result<Self> {
+        signal_hook::flag::register_conditional_default(SIGINT, cleanup.active.clone())?;
+        Ok(Self {
+            terminal,
+            events: Some(EventStream::new()),
+            cleanup,
+        })
+    }
+}
+
 impl LoopIo for TerminalIo<'_> {
     fn next_event(&mut self) -> BoxFuture<'_, Option<std::io::Result<Event>>> {
         async move {
@@ -2516,24 +2532,20 @@ impl LoopIo for TerminalIo<'_> {
             Err(err) => return Ok(std::future::ready(Err(err)).boxed()),
         };
         // 编辑器与 TUI 同在终端的前台进程组：退出 raw 模式后，Ctrl+C 会把 SIGINT 同时发给两者。
-        // 先接管它，只让编辑器命令结束；tokio 接管后直到进程退出都不恢复默认动作。
-        if let Err(err) = signal(SignalKind::interrupt()) {
-            let err = crate::editor::EditorError::Io(err.to_string());
-            return Ok(std::future::ready(Err(err)).boxed());
-        }
+        // 所以先标记终端已交出，再退出 raw 模式。
+        self.cleanup.active.store(false, Ordering::SeqCst);
         // 先释放 `EventStream` 并排空 crossterm 内部唤醒管道，确保后台读线程已让出终端再拉起编辑器。
         self.events = None;
         let _ = crossterm::event::poll(Duration::from_millis(20));
         let _ = restore_terminal_modes(&mut std::io::stdout(), self.cleanup.kitty);
         ratatui::restore();
-        self.cleanup.suspended = true;
         Ok(crate::editor::run_command(Path::new("/tmp"), content, command, true).boxed())
     }
 
     fn finish_editor(&mut self) -> anyhow::Result<()> {
-        if self.cleanup.suspended {
+        if !self.cleanup.active.load(Ordering::SeqCst) {
             crossterm::terminal::enable_raw_mode()?;
-            self.cleanup.suspended = false;
+            self.cleanup.active.store(true, Ordering::SeqCst);
             crossterm::execute!(
                 std::io::stdout(),
                 crossterm::terminal::EnterAlternateScreen,
@@ -2556,10 +2568,7 @@ pub(crate) async fn run_app(
 ) -> anyhow::Result<()> {
     // 终端初始化：建立恢复 guard → 进入 raw → 探测终端能力并选定配色 → 进入备用屏幕 → 开始交互。
     // 之后任何一步失败，guard 都会复原终端。
-    let mut cleanup = TerminalCleanup {
-        kitty: false,
-        suspended: false,
-    };
+    let mut cleanup = TerminalCleanup::new(false);
     crossterm::terminal::enable_raw_mode()?;
     // 探测在 crossterm 开始读取事件之前读完全部应答。
     let replies = crate::probe::query();
@@ -2577,11 +2586,7 @@ pub(crate) async fn run_app(
         options.project_root.clone(),
     );
     app.show_banner();
-    let mut io = TerminalIo {
-        terminal,
-        events: Some(EventStream::new()),
-        cleanup: &mut cleanup,
-    };
+    let mut io = TerminalIo::new(terminal, &mut cleanup)?;
     let mut exit = run_loop(&options, &mut app, &client, &mut io).await;
     drop(io);
     // 先复原终端，再由共同句柄有界承接既有意图；普通退出不新增取消。
@@ -2967,13 +2972,23 @@ fn install_cleanup_panic_hook(kitty: bool) {
 
 struct TerminalCleanup {
     kitty: bool,
-    suspended: bool,
+    /// TUI 是否占用终端。交给外部编辑器期间为 false：SIGINT 不结束本进程，退出时也不重复复原终端。
+    active: Arc<AtomicBool>,
+}
+
+impl TerminalCleanup {
+    fn new(kitty: bool) -> Self {
+        Self {
+            kitty,
+            active: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 #[rustfmt::skip]
 impl Drop for TerminalCleanup {
     fn drop(&mut self) {
-        if !self.suspended {
+        if self.active.load(Ordering::SeqCst) {
             let _ = restore_terminal_modes(&mut std::io::stdout(), self.kitty);
             ratatui::restore();
         }
@@ -3001,10 +3016,7 @@ mod tests {
         const PROBE: &str = "LATTICE_TUI_CLEANUP_PROBE";
         if let Ok(mode) = std::env::var(PROBE) {
             let run = || -> std::io::Result<()> {
-                let _cleanup = TerminalCleanup {
-                    kitty: false,
-                    suspended: false,
-                };
+                let _cleanup = TerminalCleanup::new(false);
                 install_cleanup_panic_hook(false);
                 enable_terminal_modes(&mut std::io::stdout(), false)?;
                 if mode == "panic" {
@@ -3044,21 +3056,13 @@ mod tests {
     #[tokio::test]
     async fn terminal_io_suspends_and_resumes_real_pty_across_external_editor() {
         const PROBE: &str = "LATTICE_TUI_EDITOR_PTY_PROBE";
-        if std::env::var_os(PROBE).is_some() {
-            let mut cleanup = TerminalCleanup {
-                kitty: true,
-                suspended: false,
-            };
+        if let Some(finished) = std::env::var_os(PROBE) {
+            let mut cleanup = TerminalCleanup::new(true);
             crossterm::terminal::enable_raw_mode().expect("进入 raw 模式");
             let terminal = ratatui::try_init().expect("初始化备用屏幕");
-            cleanup.kitty = true;
             enable_terminal_modes(&mut std::io::stdout(), true).expect("启用终端增强模式");
             let mut app = test_app(true);
-            let mut io = TerminalIo {
-                terminal,
-                events: Some(EventStream::new()),
-                cleanup: &mut cleanup,
-            };
+            let mut io = TerminalIo::new(terminal, &mut cleanup).expect("接管终端");
             io.draw(&mut app).expect("首帧绘制");
 
             let first = io
@@ -3092,14 +3096,19 @@ mod tests {
             ));
             drop(io);
             drop(cleanup);
+            // 终端收回后 SIGINT 恢复默认动作：本进程应在这里被它结束。
+            std::fs::write(finished, b"").expect("记录流程已走完");
+            signal_hook::low_level::raise(SIGINT).expect("向自身发送 SIGINT");
             return;
         }
 
         use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
         use std::io::{Read, Write};
         use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::ExitStatusExt;
 
         let dir = tempfile::tempdir().expect("创建临时目录");
+        let finished = dir.path().join("finished");
         let editor_path = dir.path().join("pty-ed");
         {
             let mut child = std::process::Command::new("tee")
@@ -3151,7 +3160,7 @@ mod tests {
                 "app::tests::terminal_io_suspends_and_resumes_real_pty_across_external_editor",
                 "--nocapture",
             ])
-            .env(PROBE, "1")
+            .env(PROBE, &finished)
             .env("VISUAL", &editor_path)
             .stdin(slave)
             .stdout(slave_out)
@@ -3179,8 +3188,13 @@ mod tests {
         drop(writer);
         let _ = drainer.join();
         assert!(
-            status.success(),
-            "真实 PTY 下 Ctrl+G 挂起恢复必须零错误退出：{status}"
+            finished.exists(),
+            "真实 PTY 下 Ctrl+G 挂起恢复必须零错误走完：{status}"
+        );
+        assert_eq!(
+            status.signal(),
+            Some(SIGINT),
+            "终端收回后 SIGINT 应恢复默认动作：{status}"
         );
     }
 

@@ -3871,7 +3871,7 @@ async fn ctrl_g_external_editor_drains_live_view_keeps_input_on_abort_and_applie
         assert!(
             aborted
                 .dock
-                .contains("警告：外部编辑器未正常退出（退出码 1），输入保持原样"),
+                .contains("警告：外部编辑器未正常退出，输入保持原样"),
             "{}",
             aborted.dock
         );
@@ -3912,7 +3912,7 @@ async fn ctrl_g_external_editor_drains_live_view_keeps_input_on_abort_and_applie
                 async move {
                     if idx == 0 {
                         assert_eq!(initial, "1\n2\n3\n4\n5\n6\n");
-                        Err(crate::editor::EditorError::Aborted("退出码 1".into()))
+                        Err(crate::editor::EditorError::Aborted)
                     } else {
                         if let Some(rx) = gate {
                             let _ = rx.await;

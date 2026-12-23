@@ -2601,6 +2601,7 @@ dependencies = [
  "ratatui",
  "rustix",
  "serde_json",
+ "signal-hook",
  "syntect",
  "tempfile",
  "tokio",

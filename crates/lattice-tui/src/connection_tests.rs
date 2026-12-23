@@ -2380,9 +2380,9 @@ fn external_editor_statuses_follow_hig_line_order_and_levels() {
             ],
         ),
         (
-            EditorError::Aborted("退出码 1".into()),
+            EditorError::Aborted,
             NoticeLevel::Warn,
-            &["警告：外部编辑器未正常退出（退出码 1），输入保持原样"],
+            &["警告：外部编辑器未正常退出，输入保持原样"],
         ),
         (
             EditorError::Io("permission denied".into()),
