@@ -34,7 +34,7 @@ pub(crate) fn statusline_text(app: &App, width: usize) -> String {
 }
 
 const CTRL_C_HINT: &str = "再按 Ctrl+C 退出";
-pub(crate) const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const LIVE_REASONING_PREVIEW_LINES: usize = 3;
 const MAX_EXPANDED_REASONING_LINES: usize = 400;
 
@@ -175,7 +175,7 @@ pub(crate) fn role_style(role: Role) -> Style {
     Style::default().fg(role_color(role))
 }
 
-/// statusline 底色上的文字；运行状态另按 `activity_style` 着色。
+/// statusline 底色上的文字。
 fn status_surface_style() -> Style {
     let palette = crate::theme::palette();
     Style::default().fg(palette.status_fg).bg(palette.status_bg)
@@ -276,10 +276,16 @@ pub(crate) enum CopyKind {
     Reply,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum CopyNotice {
-    Confirmed(CopyKind),
-    Sent,
+impl CopyKind {
+    pub(crate) fn success_label(self, outcome: &crate::clipboard::CopyOutcome) -> &'static str {
+        match outcome {
+            crate::clipboard::CopyOutcome::Osc52(_) => "已通过 OSC 52 发送复制",
+            crate::clipboard::CopyOutcome::SystemClipboard => match self {
+                Self::CodeBlock => "已复制代码块",
+                Self::Reply => "已复制回复",
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1525,80 +1531,95 @@ fn joined_width<'a>(parts: impl Iterator<Item = &'a str>) -> usize {
     width
 }
 
-/// statusline 的运行状态字段：三字状态，运行中的状态带节流动态指示与已运行秒数。
-fn activity_text(app: &App, activity: Activity) -> String {
-    let label = match activity {
-        Activity::Ready => "已就绪",
-        Activity::Waiting => "等待中",
-        Activity::Thinking => "思考中",
-        Activity::Generating => "生成中",
-        Activity::Calling => "调用中",
-        Activity::Retrying => "重试中",
-        Activity::Cancelling => "取消中",
-        Activity::Offline => "已离线",
-    };
-    match (activity, app.elapsed_secs) {
-        (Activity::Ready | Activity::Offline, _) => label.into(),
-        (_, None) => format!("{} {label}", spinner(app)),
-        (_, Some(secs)) => format!("{} {label} {secs}s", spinner(app)),
-    }
-}
-
-/// 运行类状态与取消中各有一色，已就绪与已离线与 statusline 文字同色。
-fn activity_style(activity: Activity) -> Style {
-    let palette = crate::theme::palette();
-    let color = match activity {
-        Activity::Waiting
-        | Activity::Thinking
-        | Activity::Generating
-        | Activity::Calling
-        | Activity::Retrying => palette.status_running,
-        Activity::Cancelling => palette.status_cancel,
-        Activity::Ready | Activity::Offline => palette.status_fg,
-    };
-    let style = Style::default().fg(color);
-    if activity == Activity::Ready {
-        style
-    } else {
-        style.bold()
-    }
-}
-
 fn ctrl_c_visible(app: &App) -> bool {
     app.last_ctrl_c
         .is_some_and(|then| then.elapsed() <= CTRL_C_WINDOW)
+}
+
+fn copy_notice_text(app: &App) -> Option<&'static str> {
+    app.copy_notice
+        .and_then(|(label, then)| (then.elapsed() <= CTRL_C_WINDOW).then_some(label))
 }
 
 fn display_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-/// 输入区复用运行指示的节拍。短线两端各留两格，终端再宽也只移动标题旁的一小段。
-fn title_rule(width: usize, motion: Option<(Activity, usize)>) -> String {
-    let cycle = SPINNER_FRAMES.len();
-    // 最长时有一格中心、两侧共一个周期的粗线，另加过渡符和留白。
-    let needed = 1 + cycle + 2 + 4;
-    let Some((activity, frame)) = motion.filter(|_| width >= needed) else {
-        return "─".repeat(width);
+/// 运行状态在当前 Dock 的标题旁固定显示，只有剩余横线上的短段往复移动。
+struct TitleActivity {
+    label: &'static str,
+    text: Span<'static>,
+    tick: Option<usize>,
+}
+
+impl TitleActivity {
+    /// 窄屏只保留「── 状态 」。
+    fn min_width(&self) -> usize {
+        display_width(self.label) + 4
+    }
+
+    fn new(app: &App) -> Option<Self> {
+        let activity = app.activity();
+        let label = match activity {
+            Activity::Ready => return None,
+            Activity::Waiting => "等待中",
+            Activity::Thinking => "思考中",
+            Activity::Generating => "生成中",
+            Activity::Calling => "调用中",
+            Activity::Retrying => "重试中",
+            Activity::Cancelling => "取消中",
+            Activity::Offline => "已离线",
+        };
+        let role = match activity {
+            Activity::Cancelling => Role::ToolErr,
+            Activity::Offline => Role::DimMeta,
+            _ => Role::User,
+        };
+        let tick = (activity != Activity::Offline).then_some(app.spinner_frame);
+        let text = match (tick, app.elapsed_secs) {
+            (None, _) => label.into(),
+            (Some(_), None) => format!("{} {label}", spinner(app)),
+            (Some(_), Some(secs)) => format!("{} {label} {secs}s", spinner(app)),
+        };
+        Some(Self {
+            label,
+            text: Span::styled(text, role_style(role).bold()),
+            tick,
+        })
+    }
+}
+
+/// 在横线两端折返，每帧最多走两格。折返点由可用宽度决定，与指示符的循环周期无关。
+fn title_rule(spans: &mut Vec<Span<'static>>, width: usize, activity: Option<TitleActivity>) {
+    const MARK: &str = "╼━━╾";
+    let Some(mut activity) = activity.filter(|a| width > a.min_width()) else {
+        spans.push(Span::raw("─".repeat(width)));
+        return;
     };
-    let step = frame % cycle;
-    let (offset, length) = match activity {
-        Activity::Ready | Activity::Offline => return "─".repeat(width),
-        Activity::Waiting | Activity::Thinking => {
-            let radius = step.min(cycle - step);
-            (cycle / 2 - radius, 1 + radius * 2)
-        }
-        Activity::Generating | Activity::Calling => (step, 2),
-        Activity::Retrying | Activity::Cancelling => (cycle - 1 - step, 2),
+    // 用不含秒数的宽度确定周期。9s 变成 10s 时只缩短行程，保持当前方向和进度。
+    let steps = width
+        .saturating_sub(activity.min_width() + MARK.width())
+        .div_ceil(2);
+    // 标题与状态间留两格横线，状态后至少留一格横线。窄屏优先保留状态文字。
+    if width < activity.text.width() + 5 {
+        activity.text.content = activity.label.into();
+        activity.tick = None;
+    }
+    let track = width.saturating_sub(activity.text.width() + 4);
+    let style = activity.text.style;
+    spans.extend([Span::raw("── "), activity.text, Span::raw(" ")]);
+    let travel = track.saturating_sub(MARK.width());
+    let Some(tick) = activity.tick.filter(|_| travel >= 2) else {
+        spans.push(Span::raw("─".repeat(track)));
+        return;
     };
-    let left = 2 + offset;
-    let right = width.saturating_sub(left + length + 2);
-    format!(
-        "{}╼{}╾{}",
-        "─".repeat(left),
-        "━".repeat(length),
-        "─".repeat(right)
-    )
+    let phase = tick % (steps * 2);
+    let left = steps.saturating_sub(phase.abs_diff(steps)) * travel / steps;
+    spans.extend([
+        Span::raw("─".repeat(left)),
+        Span::styled(MARK, style),
+        Span::raw("─".repeat(travel.saturating_sub(left))),
+    ]);
 }
 
 /// 标题线从行首画到 `width`。先给文字分配宽度，动效只占用剩余的横线。
@@ -1607,7 +1628,7 @@ fn title_line(
     role: Role,
     right: &[Span<'static>],
     width: usize,
-    motion: Option<(Activity, usize)>,
+    activity: Option<TitleActivity>,
 ) -> Line<'static> {
     let dim = role_style(Role::DimMeta);
     if width < 5 {
@@ -1615,7 +1636,10 @@ fn title_line(
     }
     let mut right = right;
     let mut right_w = joined_width(right.iter().map(|s| s.content.as_ref()));
-    let minimum = 9usize.saturating_add(display_width(title));
+    let status_w = activity.as_ref().map_or(0, TitleActivity::min_width);
+    let minimum = 9usize
+        .saturating_add(display_width(title))
+        .saturating_add(status_w);
     while let Some((first, rest)) = right.split_first() {
         if minimum.saturating_add(right_w) <= width {
             break;
@@ -1634,8 +1658,8 @@ fn title_line(
         Span::raw("── "),
         Span::styled(title, role_style(role).bold()),
         Span::raw(" "),
-        Span::raw(title_rule(rule_w, motion)),
     ];
+    title_rule(&mut spans, rule_w, activity);
     if !right.is_empty() {
         for (i, field) in right.iter().enumerate() {
             spans.push(Span::raw(if i == 0 { " " } else { " · " }));
@@ -1940,6 +1964,29 @@ mod tests {
     }
 
     #[test]
+    fn dock_status_fits_narrow_titles_and_offline_stops_the_clock() {
+        let mut app = test_app();
+        app.phase = crate::app::TurnPhase::Cancelling;
+        app.elapsed_secs = Some(12);
+        let title =
+            |app: &App, width| title_line("USER", Role::User, &[], width, TitleActivity::new(app));
+        let cancelling = title(&app, 60);
+        assert!(cancelling.spans.iter().any(|span| {
+            span.content == "⠋ 取消中 12s"
+                && span.style.fg == Some(crate::theme::palette().tool_err)
+        }));
+        for width in 0..=80 {
+            assert_eq!(title(&app, width).width(), width);
+        }
+        assert_eq!(title(&app, 20).to_string(), "── USER ── 取消中 ──");
+        assert!(!title(&app, 24).to_string().contains('╼'));
+        app.connected = false;
+        let offline = title(&app, 60).to_string();
+        assert!(offline.starts_with("── USER ── 已离线 "), "{offline}");
+        assert!(!offline.contains("12s") && !offline.contains('╼'));
+    }
+
+    #[test]
     fn short_dock_keeps_the_command_that_tab_will_insert_in_view() -> anyhow::Result<()> {
         use crate::input::KeyAction;
         let mut app = test_app();
@@ -1956,7 +2003,7 @@ mod tests {
             let row = input_y + 1;
             let selected: String = (0..10).map(|x| buffer[(x, row)].symbol()).collect();
             assert_eq!(selected, "/reconnect", "只够一条候选时应显示当前选择");
-            assert_eq!(buffer[(0, row)].fg, crate::theme::palette().user);
+            assert_ne!(buffer[(0, row)].bg, Color::Reset);
         }
         app.apply_action(KeyAction::Complete);
         assert_eq!(app.input.text(), "/reconnect");
@@ -2009,17 +2056,13 @@ mod tests {
         );
         let first_cand: String = (0..6).map(|x| buf[(x, 3)].symbol()).collect();
         assert_eq!(first_cand, "/model");
-        assert_eq!(
-            buf[(0, 3)].fg,
-            crate::theme::palette().user,
-            "选中候选命令名应使用 User 角色色高亮"
-        );
-        assert!(
-            buf[(0, 3)]
-                .modifier
-                .contains(ratatui::style::Modifier::BOLD),
-            "选中候选命令名应加粗"
-        );
+        let highlight = buf[(0, 3)].bg;
+        assert_ne!(highlight, Color::Reset, "选中候选应铺底色");
+        assert!(!row_text(buf, 3).contains('›'));
+        for x in [0, 8, 12, 79] {
+            assert_eq!(buf[(x, 3)].bg, highlight, "底色应覆盖命令、说明及行尾");
+            assert_eq!(buf[(x, 4)].bg, Color::Reset);
+        }
         let desc_col_all = row_text(buf, 3)
             .find("修改当前会话的模型")
             .expect("含命令说明");
@@ -2031,6 +2074,12 @@ mod tests {
             crate::theme::palette().dim,
             "未选中候选应使用 DimMeta 角色色"
         );
+
+        app.apply_action(crate::input::KeyAction::Down);
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        let moved = terminal.backend().buffer();
+        assert_eq!(moved[(0, 3)].bg, Color::Reset);
+        assert_eq!(moved[(79, 4)].bg, highlight);
 
         // 继续输入 `/m` 筛选后，说明列保持固定列位不跳动。
         app.input.insert_char('m');

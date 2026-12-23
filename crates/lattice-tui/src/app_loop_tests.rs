@@ -4198,8 +4198,8 @@ fn reasoning_preview_auto_fold_browse_toggle_and_global_ctrl_o() {
     assert_eq!(app.activity(), Activity::Thinking);
     let screen = draw_screen(app);
     assert!(
-        statusline_of(&screen).contains("⠋ 思考中"),
-        "流式推理时 statusline 应带动态指示显示思考中：{screen}"
+        screen.contains("── USER ── ⠋ 思考中") && !statusline_of(&screen).contains("思考中"),
+        "流式推理时运行状态应显示在输入区标题线上：{screen}"
     );
     assert!(screen.contains("▸ ⠋ 思考中 · 6 行"), "{screen}");
     assert!(

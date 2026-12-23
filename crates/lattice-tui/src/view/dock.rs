@@ -432,6 +432,24 @@ struct MessageModule<'a> {
     status: &'a Status,
 }
 
+struct DockTitle {
+    area: Rect,
+    activity: Option<TitleActivity>,
+}
+
+impl DockTitle {
+    fn render(self, frame: &mut Frame, label: &str, role: Role, right: &[Span<'static>]) {
+        let line = title_line(
+            label,
+            role,
+            right,
+            usize::from(self.area.width),
+            self.activity,
+        );
+        frame.render_widget(Paragraph::new(line), self.area);
+    }
+}
+
 pub(crate) enum DockIntent {
     Edit(crate::input::KeyAction),
     Submit,
@@ -498,7 +516,10 @@ impl<'a> Dock<'a> {
         let spare = area.height.saturating_sub(min_rows);
         let spacer = u16::from(spare >= 2);
         let title_h = u16::from(spare >= 1);
-        let title_area = Rect::new(area.x, area.y.saturating_add(spacer), area.width, title_h);
+        let title = DockTitle {
+            area: Rect::new(area.x, area.y.saturating_add(spacer), area.width, title_h),
+            activity: TitleActivity::new(self.app),
+        };
         let content = Rect::new(
             area.x,
             area.y.saturating_add(spacer + title_h),
@@ -506,14 +527,9 @@ impl<'a> Dock<'a> {
             area.height.saturating_sub(spacer + title_h),
         );
         match &self.top {
-            Module::Input(module) => module.render(
-                frame,
-                title_area,
-                content,
-                (self.app.activity(), self.app.spinner_frame),
-            ),
-            Module::Panel(module) => module.render(frame, title_area, content),
-            Module::Message(module) => module.render(frame, title_area, content),
+            Module::Input(module) => module.render(frame, title, content),
+            Module::Panel(module) => module.render(frame, title, content),
+            Module::Message(module) => module.render(frame, title, content),
         }
     }
 }
@@ -543,7 +559,7 @@ impl InputModule<'_> {
         u16::try_from(input_rows.saturating_add(suggestion_rows)).unwrap_or(u16::MAX)
     }
 
-    fn render(&self, frame: &mut Frame, title: Rect, area: Rect, motion: (Activity, usize)) {
+    fn render(&self, frame: &mut Frame, title: DockTitle, area: Rect) {
         let (visual, cursor_row, cursor_col) = input_visual(self.input, area.width);
         let total_h = usize::from(area.height);
         let sugg_wanted = self.suggestions.as_ref().map_or(0, |s| s.height());
@@ -578,18 +594,9 @@ impl InputModule<'_> {
             right.push(Span::raw(format!("{} 条评论待发送", self.comments)));
         }
         let title_label = if self.slash_mode { "SLASH" } else { "USER" };
-        frame.render_widget(
-            Paragraph::new(title_line(
-                title_label,
-                Role::User,
-                &right,
-                title.width as usize,
-                Some(motion),
-            )),
-            title,
-        );
+        title.render(frame, title_label, Role::User, &right);
         // 输入区不显示提示符，正文与对话记录正文同列；输入为空时显示一行占位提示。
-        let mut shown = if self.input.is_empty() {
+        let shown = if self.input.is_empty() {
             vec![Line::from(Span::styled(
                 INPUT_PLACEHOLDER,
                 role_style(Role::DimMeta),
@@ -602,6 +609,7 @@ impl InputModule<'_> {
                 .map(|text| Line::from(Span::styled(text.clone(), role_style(Role::Assistant))))
                 .collect::<Vec<_>>()
         };
+        frame.render_widget(Paragraph::new(shown), area);
         if sugg_h > 0
             && let Some(sugg) = &self.suggestions
         {
@@ -611,23 +619,25 @@ impl InputModule<'_> {
                 .max()
                 .unwrap_or(0);
             let (items, selected) = choice_window(&sugg.items, sugg.selected, sugg_h);
+            let palette = crate::theme::palette();
             for (index, row) in items.iter().enumerate() {
-                let (primary_style, secondary_style) = if index == selected {
-                    (role_style(Role::User).bold(), role_style(Role::Assistant))
+                let style = if index == selected {
+                    Style::default()
+                        .fg(palette.completion_fg)
+                        .bg(palette.completion_bg)
                 } else {
-                    (role_style(Role::DimMeta), role_style(Role::DimMeta))
+                    role_style(Role::DimMeta)
                 };
                 let pad = col_w.saturating_sub(display_width(row.command));
-                let arrow = if index == selected { " › " } else { "   " };
-                let spans = vec![
-                    Span::styled(row.command, primary_style),
-                    Span::styled(format!("{}{arrow}", " ".repeat(pad)), primary_style),
-                    Span::styled(row.description, secondary_style),
-                ];
-                shown.push(clip_spans(spans, area.width));
+                let text = format!("{}{}  {}", row.command, " ".repeat(pad), row.description);
+                // 用整行区域铺底色，说明末尾及右侧空白也跟随选中项。
+                let y = area.y.saturating_add((height + index) as u16);
+                frame.render_widget(
+                    Paragraph::new(text).style(style),
+                    Rect::new(area.x, y, area.width, 1),
+                );
             }
         }
-        frame.render_widget(Paragraph::new(shown), area);
         let y = cursor_row.saturating_sub(scroll) as u16;
         let x = cursor_col as u16;
         if self.focused && y < area.height && x < area.width {
@@ -679,7 +689,7 @@ impl PanelModule<'_> {
         u16::try_from(rows.max(1)).unwrap_or(u16::MAX)
     }
 
-    fn render(&self, frame: &mut Frame, title: Rect, area: Rect) {
+    fn render(&self, frame: &mut Frame, title: DockTitle, area: Rect) {
         if let Panel::Help { lines, scroll } = self.panel {
             let wrapped = guide_lines(lines, area.width, Role::Assistant);
             let visible_h = usize::from(area.height);
@@ -696,16 +706,7 @@ impl PanelModule<'_> {
                 right.push(Span::raw(format!("↓ {below} 行")));
             }
             right.push("Esc 关闭".into());
-            frame.render_widget(
-                Paragraph::new(title_line(
-                    "HELP",
-                    Role::Assistant,
-                    &right,
-                    title.width as usize,
-                    None,
-                )),
-                title,
-            );
+            title.render(frame, "HELP", Role::Assistant, &right);
             frame.render_widget(
                 Paragraph::new(
                     wrapped
@@ -718,15 +719,11 @@ impl PanelModule<'_> {
             );
             return;
         }
-        frame.render_widget(
-            Paragraph::new(title_line(
-                self.panel.title(),
-                Role::Assistant,
-                &["Enter 选定 · Esc 取消".into()],
-                title.width as usize,
-                None,
-            )),
-            title,
+        title.render(
+            frame,
+            self.panel.title(),
+            Role::Assistant,
+            &["Enter 选定 · Esc 取消".into()],
         );
         let picker = self.panel.picker().expect("选择面板");
         let matches = picker.matches();
@@ -804,23 +801,14 @@ impl MessageModule<'_> {
         u16::try_from(rows.max(1)).unwrap_or(u16::MAX)
     }
 
-    fn render(&self, frame: &mut Frame, title: Rect, area: Rect) {
+    fn render(&self, frame: &mut Frame, title: DockTitle, area: Rect) {
         let (label, title_role, text_role) = match self.status.level {
             NoticeLevel::Warn => ("WARN", Role::Warn, Role::Assistant),
             NoticeLevel::Error => ("ERROR", Role::ToolErr, Role::ToolErr),
             // `DockState::offer` 不接 Info；这一支只为穷尽匹配，沿用对话记录中的暗色。
             NoticeLevel::Info => ("INFO", Role::DimMeta, Role::DimMeta),
         };
-        frame.render_widget(
-            Paragraph::new(title_line(
-                label,
-                title_role,
-                &[Span::raw("Esc 关闭").bold()],
-                title.width as usize,
-                None,
-            )),
-            title,
-        );
+        title.render(frame, label, title_role, &[Span::raw("Esc 关闭").bold()]);
         let shown = body(&status_text(self.status), area.width, role_style(text_role));
         frame.render_widget(Paragraph::new(shown), area);
     }

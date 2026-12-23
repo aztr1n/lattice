@@ -40,27 +40,22 @@ else:
 
 | 前景角色 | 深色 | 浅色 | 用途 |
 | --- | --- | --- | --- |
-| User | iris-7 `#8695e3` | iris-10 `#4a54b2` | `USER` / `USER · <channel>` 与 `SLASH` 标题、内联补全选中项 |
+| User | iris-7 `#8695e3` | iris-10 `#4a54b2` | `USER` / `USER · <channel>` 与 `SLASH` 标题、Dock 运行状态和往复短线（取消与离线除外） |
 | Assistant | 终端默认前景色 | 终端默认前景色 | agent 标题、正文、输入、评论正文、Warn 正文和面板的标题与内容 |
 | ToolOk | cyan-7 `#2ab0b0` | cyan-10 `#006f6f` | 成功勾号、Info 级的完成结局（整行）、diff 新增行 |
-| ToolErr | signal-red-7 `#e8736c` | signal-red-10 `#b21823` | 失败符号、错误摘要、Error 级状态消息、ERROR 标题和 diff 删除行 |
+| ToolErr | signal-red-7 `#e8736c` | signal-red-10 `#b21823` | 取消中的运行状态和往复短线、失败符号、错误摘要、Error 级状态消息、ERROR 标题和 diff 删除行 |
 | Warn | amber-7 `#d38926` | amber-10 `#885300` | WARN 标题 |
-| DimMeta | warm-gray-8 `#857f78` | warm-gray-9 `#777068` | 状态、工具名、字节数、标题线与右端状态、进入对话记录的 Info 与 Warn 状态消息（Info 级的完成结局除外）、启动横幅及 Markdown 的引用、链接 URL、分隔线、表格框线、代码块装饰线和 diff 头 |
+| DimMeta | warm-gray-8 `#857f78` | warm-gray-9 `#777068` | 离线状态、工具名、字节数、标题线与右端状态、进入对话记录的 Info 与 Warn 状态消息（Info 级的完成结局除外）、启动横幅及 Markdown 的引用、链接 URL、分隔线、表格框线、代码块装饰线和 diff 头 |
 
 ### 填充面
 
 | 填充面 | 深色 | 浅色 | 文字 |
 | --- | --- | --- | --- |
-| statusline | navy-11 `#2c4267` | navy-3 `#dee7f5` | 字段文字深色 warm-gray-6 `#b8b3ae`、浅色 warm-gray-10 `#665f58`；运行状态见下表 |
+| statusline | navy-11 `#2c4267` | navy-3 `#dee7f5` | 字段文字深色 warm-gray-6 `#b8b3ae`、浅色 warm-gray-10 `#665f58` |
+| 内联补全选中项 | iris-11 `#333a7c` | iris-3 `#dfe5fe` | 命令与说明使用深色 iris-1 `#f9faff`、浅色 iris-12 `#1f254b` |
 | 评论锚点 | iris-12 `#1f254b` | iris-3 `#dfe5fe` | 文字保留原前景色 |
 | 评论卡片 | warm-gray-12 `#2b2825` | warm-gray-2 `#f4f3f2` | 正文 Assistant，引文与右端状态 DimMeta |
 | COMMENT 标签 | iris-9 `#5965ca` | iris-4 `#ccd5ff` | 加粗；深色 cream-2 `#f5f3ef`，浅色 iris-12 `#1f254b` |
-
-| statusline 运行状态 | 深色 | 浅色 |
-| --- | --- | --- |
-| `等待中`、`生成中`、`调用中`、`重试中` | iris-5 `#b8c4fa` | iris-10 `#4a54b2` |
-| `取消中` | signal-red-6 `#f8958d` | signal-red-10 `#b21823` |
-| `已就绪`、`已离线` | 与 statusline 字段文字相同 | 与 statusline 字段文字相同 |
 
 正文默认使用 Assistant；成功、失败符号与工具元信息分别着色。界面角色中 amber 只用于 WARN 标题。前景角色限于上表六种，除上表填充面外不铺背景色。
 
@@ -70,7 +65,7 @@ else:
 | --- | --- | --- |
 | User、ToolOk、ToolErr、Warn | 4.5 | 深色 `#000000`、`#1e1e1e`、`#1c293e`（navy-12）、`#282c34`；浅色 `#ffffff`、`#fbfaf8`、`#fdf6e3`、`#eeeeee` |
 | DimMeta 与代码高亮的各成分 | 3 | 同上 |
-| statusline 字段文字与运行状态 | 4.5 | 所在配色的 statusline 底色 |
+| statusline 字段文字、内联补全选中项文字 | 4.5 | 各自的底色 |
 | COMMENT 标签文字 | 4.5 | 所在配色的标签底色 |
 | 评论卡片中的 DimMeta | 3 | 所在配色的卡片底色 |
 

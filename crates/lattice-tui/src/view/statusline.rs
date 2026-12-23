@@ -3,23 +3,6 @@
 
 use super::*;
 
-impl CopyNotice {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Confirmed(CopyKind::CodeBlock) => "已复制代码块",
-            Self::Confirmed(CopyKind::Reply) => "已复制回复",
-            Self::Sent => "已通过 OSC 52 发送复制",
-        }
-    }
-
-    fn compact(self) -> [&'static str; 2] {
-        match self {
-            Self::Confirmed(_) => ["✓ 已复制", "✓"],
-            Self::Sent => ["↗ OSC 52", "↗"],
-        }
-    }
-}
-
 pub(super) fn render(frame: &mut Frame, app: &App, browse: Option<&str>, area: Rect) {
     frame.render_widget(
         Paragraph::new(line(app, browse, usize::from(area.width))).style(status_surface_style()),
@@ -28,14 +11,15 @@ pub(super) fn render(frame: &mut Frame, app: &App, browse: Option<&str>, area: R
 }
 
 /// 翻看提示、复制回执提示与浏览时的操作提示合为一个字段。
-fn browse_field(app: &App, hint: Option<&str>) -> Option<String> {
+fn browse_field(app: &App, below: usize, browse: Option<&str>) -> Option<String> {
     let mut parts = Vec::new();
-    let below = app.viewport.hidden_below();
     if !app.viewport.following() && below > 0 {
         parts.push(format!("↓ {below} 行"));
     }
-    if let Some(hint) = hint {
-        parts.push(hint.to_owned());
+    if let Some(copied) = copy_notice_text(app) {
+        parts.push(copied.to_owned());
+    } else if let Some(browse) = browse {
+        parts.push(browse.to_owned());
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
@@ -46,10 +30,7 @@ pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'stati
     if width < 2 {
         return Line::from(Span::styled(" ".repeat(width), dim));
     }
-    let copied = app
-        .copy_notice
-        .and_then(|(notice, then)| (then.elapsed() <= CTRL_C_WINDOW).then_some(notice));
-    let activity = app.activity();
+    let below = app.viewport.hidden_below();
     let session = session_field(app.session_id);
     let head = app.current_head();
     let effort = head.effort.map(|effort| effort.to_string());
@@ -61,7 +42,7 @@ pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'stati
         effort.as_deref(),
     ];
     let mut right = [
-        browse_field(app, copied.map(CopyNotice::label).or(browse)),
+        browse_field(app, below, browse),
         ctrl_c_visible(app).then(|| CTRL_C_HINT.into()),
         (app.drafts.is_editing() || (matches!(app.focus, Focus::Dock) && app.dock.shows_input()))
             .then(|| {
@@ -74,7 +55,6 @@ pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'stati
             }),
         app.turn_usage.as_ref().and_then(format_turn),
         app.context_tokens.map(format_context),
-        Some(activity_text(app, activity)),
     ];
     let room = width.saturating_sub(2);
     // 先省略两个按键提示，再从最宽的字段开始省略；只剩一个字段时交给下方裁剪。
@@ -106,18 +86,6 @@ pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'stati
             Slot::Right(index) => right[index] = None,
         }
     }
-    // 翻看字段已被省略时，只用余下的空位提示复制结果，不再挤掉其他字段。
-    if right[0].is_none()
-        && let Some(notice) = copied
-    {
-        for label in notice.compact() {
-            right[0] = Some(label.into());
-            if fits(&left, &right, room) {
-                break;
-            }
-            right[0] = None;
-        }
-    }
     let left_w = joined_width(left.iter().copied().flatten());
     let right_w = joined_width(right.iter().filter_map(|s| s.as_deref()));
     let gap = room.saturating_sub(left_w + right_w);
@@ -145,12 +113,7 @@ pub(super) fn line(app: &App, browse: Option<&str>, width: usize) -> Line<'stati
             spans.push(Span::styled(" · ", dim));
         }
         first = false;
-        let style = match index {
-            0 if copied.is_some() => dim.bold().underlined(),
-            1 => dim.bold(),
-            5 => activity_style(activity),
-            _ => dim,
-        };
+        let style = if index == 1 { dim.bold() } else { dim };
         spans.push(Span::styled(text, style));
     }
     let mut out = vec![Span::styled(" ", dim)];
@@ -174,8 +137,8 @@ enum Slot {
     Right(usize),
 }
 
-/// 等宽字段的省略先后：上下文、本轮用量、档位、提供商、模型、session、agent、翻看提示、运行状态。
-const TIE_ORDER: [Slot; 9] = [
+/// 等宽字段的省略先后：上下文、本轮用量、档位、提供商、模型、session、agent、翻看提示。
+const TIE_ORDER: [Slot; 8] = [
     Slot::Right(4),
     Slot::Right(3),
     Slot::Left(4),
@@ -184,7 +147,6 @@ const TIE_ORDER: [Slot; 9] = [
     Slot::Left(0),
     Slot::Left(1),
     Slot::Right(0),
-    Slot::Right(5),
 ];
 
 /// SessionId 只显示前 8 个字符，从启动起就显示。
@@ -513,38 +475,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn clipped_copy_feedback_distinguishes_sent_from_confirmed_and_expires() {
-        use crate::clipboard::CopyOutcome;
-        let mut app = super::super::tests::test_app();
-        app.apply_view(lattice_local::LocalUpdate::Head(test_head(
-            "tui-mock",
-            Some("tui-mock"),
-            Some("local"),
-            None,
-        )));
-        app.context_tokens = Some(2);
-        app.turn_usage = Some(summary([(json!({"input":2,"output":2}), Partial, None)]));
-        let now = tokio::time::Instant::now();
-        let sequence = crate::clipboard::encode_osc52("回复").unwrap();
-        app.apply_copy_result(CopyKind::Reply, &Ok(CopyOutcome::Osc52(sequence)), now);
-        let sent = line(&app, None, 86).to_string();
-        assert!(
-            sent.contains("↗ OSC 52") && !sent.contains("已复制"),
-            "{sent}"
-        );
-        assert!(sent.contains("↑2 ↓2 $? · 上下文 2 · 已就绪"), "{sent}");
-        assert_eq!(sent.width(), 86);
-        app.apply_copy_result(CopyKind::Reply, &Ok(CopyOutcome::SystemClipboard), now);
-        let confirmed = line(&app, None, 80).to_string();
-        assert!(
-            confirmed.contains('✓') && !confirmed.contains("OSC"),
-            "{confirmed}"
-        );
-        tokio::time::advance(std::time::Duration::from_secs(3)).await;
-        assert!(!line(&app, None, 80).to_string().contains('✓'));
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn narrow_statusline_omits_whole_usage_and_uses_display_width() {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let mut app = super::super::tests::test_app();
@@ -560,7 +490,7 @@ mod tests {
                 Partial,
                 Some((123.45, false)),
             )]));
-            let equal_width = line(&app, None, 50).to_string();
+            let equal_width = line(&app, None, 41).to_string();
             assert!(equal_width.contains("≈$123.45"), "{equal_width}");
             assert!(!equal_width.contains("上下文"), "{equal_width}");
 
@@ -578,28 +508,14 @@ mod tests {
             )]));
             app.phase = crate::app::TurnPhase::Cancelling;
             app.elapsed_secs = Some(12);
-            let palette = crate::theme::palette();
-            let cancelling = line(&app, None, 200);
-            assert!(
-                cancelling
-                    .spans
-                    .iter()
-                    .any(|span| span.content == "⠋ 取消中 12s"
-                        && span.style.fg == Some(palette.status_cancel))
-            );
-            // 断连时只写“已离线”，替换运行状态，不计时。
+            assert!(!line(&app, None, 200).to_string().contains("取消中"));
             app.connected = false;
             app.last_ctrl_c = Some(tokio::time::Instant::now());
             let wide = line(&app, None, 200);
             assert!(wide.to_string().contains("再按 Ctrl+C 退出"));
             assert!(wide.to_string().contains("↑12.3k ↓1.2k 缓存 80% $0.04"));
-            assert!(
-                wide.spans.iter().any(
-                    |span| span.content == "已离线" && span.style.fg == Some(palette.status_fg)
-                )
-            );
-            assert!(!wide.to_string().contains("取消中"), "{wide}");
-            let without_newline_hint = line(&app, None, 130).to_string();
+            assert!(!wide.to_string().contains("已离线"), "{wide}");
+            let without_newline_hint = line(&app, None, 121).to_string();
             assert!(
                 !without_newline_hint.contains("Alt+Enter 换行"),
                 "{without_newline_hint}"
@@ -612,7 +528,7 @@ mod tests {
                 without_newline_hint.contains("↑12.3k ↓1.2k 缓存 80% $0.04"),
                 "{without_newline_hint}"
             );
-            let without_key_hints = line(&app, None, 110).to_string();
+            let without_key_hints = line(&app, None, 101).to_string();
             assert!(
                 !without_key_hints.contains("Alt+Enter 换行"),
                 "{without_key_hints}"
@@ -625,7 +541,7 @@ mod tests {
                 without_key_hints.contains("↑12.3k ↓1.2k 缓存 80% $0.04"),
                 "{without_key_hints}"
             );
-            let without_usage = line(&app, None, 100).to_string();
+            let without_usage = line(&app, None, 91).to_string();
             for field in ["↑12.3k", "↓1.2k", "缓存", "$"] {
                 assert!(!without_usage.contains(field), "{without_usage}");
             }

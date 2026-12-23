@@ -962,6 +962,14 @@ fn pty_second_ctrl_c_preserves_cancel_acknowledgement() {
     support::finish_recorded(evidence, result);
 }
 
+/// 正文可能还在流式生成，等它后面的完成行出现，避免把上一轮的结局当成本轮结局。
+fn completed_reply(frame: &str, reply: &str) -> bool {
+    frame
+        .rsplit_once(reply)
+        .and_then(|(_, rest)| rest.split_once("✓ turn "))
+        .is_some_and(|(_, closing)| closing.contains(" 完成"))
+}
+
 /// 每次读取本次窗口尺寸调整产生的完整帧，不从累计输出推断当前面板。
 #[track_caller]
 fn wait_pty_frame(
@@ -1122,8 +1130,8 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         gate.wait_until_stalled(2, step()).unwrap();
         // 自动重试只改变运行状态，面板和已输入的筛选词保持可用。
         let retrying = wait_pty_frame(&mut tui, step(), |text| {
-            text.contains("重试中")
-                && text.contains("MODEL")
+            text.split_once("── MODEL ── ")
+                .is_some_and(|(_, rest)| rest.split_whitespace().nth(1) == Some("重试中"))
                 && text.matches("local/preview").count() == 2
         });
         assert!(!retrying.contains("WARN") && !retrying.contains("panel retry"));
@@ -1148,8 +1156,9 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         );
         gate.release_next(step()).unwrap();
         let panel_done = wait_pty_frame(&mut tui, step(), |text| {
-            text.contains("panel tool complete") && text.contains("已就绪")
+            completed_reply(text, "panel tool complete")
         });
+        assert!(!panel_done.contains("已就绪"), "{panel_done}");
         assert!(
             tool_line(&panel_done, "read_panel_note", 30).is_some(),
             "假工具结果应在 TUI 中按实际字节长度显示：{panel_done}"
@@ -1174,7 +1183,7 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         gate.wait_until_stalled(4, step()).unwrap();
         gate.release_next(step()).unwrap();
         wait_pty_frame(&mut tui, step(), |text| {
-            text.contains("panel inherited complete") && text.contains("已就绪")
+            completed_reply(text, "panel inherited complete")
         });
         let before = support::ipc(&world, step(), json!({"operation":"head","session_id":sid}));
         let before_log = query(&session, &mut evidence, &["--json", "session", "log", sid]);
@@ -1190,7 +1199,9 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         tui.wait_for(step(), |text| text.contains("panel inherited complete"))
             .unwrap();
         wait_pty_frame(&mut tui, step(), |text| {
-            text.contains("gpt-6-luna") && text.contains("off") && text.contains("已就绪")
+            text.contains("gpt-6-luna")
+                && text.contains("off")
+                && completed_reply(text, "panel inherited complete")
         });
         assert_eq!(server.captured_requests().len(), 4);
         // 轮次结束后切换到不支持当前档位 `off` 的模型：出现档位调整 `Info`，状态行显示新模型与档位。
@@ -1273,7 +1284,7 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         gate.wait_until_stalled(5, step()).unwrap();
         gate.release_next(step()).unwrap();
         wait_pty_frame(&mut tui, step(), |text| {
-            text.contains("panel reopened complete") && text.contains("已就绪")
+            completed_reply(text, "panel reopened complete")
         });
         let mut watcher = support::Watcher::open(&world, step(), sid);
         let view = watcher.initial();
@@ -1392,7 +1403,7 @@ fn pty_tui_renders_external_feed_context_op_and_submits_self_contained_dual_chan
         // 1. 首轮从 TUI 发出普通消息，获得可评论的已关闭助手正文。
         tui.send_line("tui first turn").expect("发送首轮消息失败");
         wait_pty_frame(&mut tui, step(), |frame| {
-            frame.contains("assistant reply target") && frame.contains("已就绪")
+            completed_reply(frame, "assistant reply target")
         });
 
         // 2. 外部 CLI 经 session feed 与 session context-op 追加多渠道输入与上下文编辑，核验 TUI 实时呈现。
@@ -1474,7 +1485,7 @@ fn pty_tui_renders_external_feed_context_op_and_submits_self_contained_dual_chan
         tui.send_line("follow up question")
             .expect("提交带评论的普通消息失败");
         let after_dual = wait_pty_frame(&mut tui, step(), |frame| {
-            frame.contains("dual channel reply") && frame.contains("已就绪")
+            completed_reply(frame, "dual channel reply")
         });
         assert!(
             after_dual.contains("USER · tui/comment")
@@ -1724,8 +1735,11 @@ fn pty_stopped_attempt_partial_text_survives_retry_reconnect_and_reopen() {
             frame.contains("半截片段乙")
                 && frame.contains("失败 · 回复不完整")
                 && frame.contains("ERROR")
-                && frame.contains("已就绪")
         });
+        assert!(
+            !failed.contains("已就绪") && !failed.contains("重试中"),
+            "{failed}"
+        );
         assert!(!failed.contains("半截片段甲"));
         assert_eq!(failed.matches("回复不完整").count(), 1);
         tui.send_keys(b"\x1b").unwrap();

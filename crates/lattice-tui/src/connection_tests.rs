@@ -1822,7 +1822,7 @@ fn incompatible_backend_observation_loss_never_suggests_reconnect() {
     );
 }
 
-/// statusline 的运行状态只按条目与生成中的文字判定；断连时替换为已离线。
+/// 运行状态只按条目与生成中的文字判定；断连时替换为已离线。
 #[test]
 fn activity_follows_entries_and_generating_text() {
     let mut app = test_app(true);
@@ -1950,12 +1950,16 @@ async fn running_dock_moves_only_the_rule_and_stops_when_the_turn_ends() {
     );
     app.input.set_text("下一条");
     assert!(app.apply_action(KeyAction::Submit).is_none());
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(72, 12)).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
     let mut draw = |app: &mut App| {
         terminal
             .draw(|frame| crate::view::draw(frame, app))
             .unwrap();
         let screen = buffer_text(terminal.backend().buffer());
+        let bottom = screen.lines().last().unwrap();
+        for label in ["等待中", "生成中", "已就绪"] {
+            assert!(!bottom.contains(label), "底栏不重复显示运行状态：{bottom}");
+        }
         let title = screen
             .lines()
             .rfind(|row| row.starts_with("── USER "))
@@ -1963,31 +1967,44 @@ async fn running_dock_moves_only_the_rule_and_stops_when_the_turn_ends() {
         (title.to_owned(), terminal.get_cursor_position().unwrap())
     };
     let (first, cursor) = draw(&mut app);
+    assert!(first.starts_with("── USER ── ⠋ 等待中 0s "), "{first}");
     let start = Instant::now();
-    assert!(app.tick_spinner(start + Duration::from_millis(120)));
-    let (next, moved) = draw(&mut app);
-    assert!(
-        next.matches('━').count() > first.matches('━').count(),
-        "等待时短线应逐渐展开"
-    );
-    assert_eq!(cursor, moved);
-    for title in [first, next] {
+    let mut positions = Vec::new();
+    for tick in 0..=20 {
+        let now = start + Duration::from_millis(120 * tick);
+        app.tick_elapsed(now);
+        app.tick_spinner(now);
+        let (title, moved) = draw(&mut app);
+        assert_eq!(cursor, moved);
         assert!(
             title.ends_with(" 本轮结束后才能提交 · Ctrl+C 取消 ──"),
             "{title}"
         );
-        assert_eq!(unicode_width::UnicodeWidthStr::width(title.as_str()), 72);
+        assert_eq!(unicode_width::UnicodeWidthStr::width(title.as_str()), 80);
+        positions.push(title.chars().position(|c| c == '╼').expect("短线应可见"));
     }
+    assert!(
+        positions.windows(2).all(|p| p[0].abs_diff(p[1]) <= 2),
+        "折返时不跳帧：{positions:?}"
+    );
+    assert!(positions.windows(2).any(|p| p[1] > p[0]));
+    assert!(positions.windows(2).any(|p| p[1] < p[0]));
     app.apply_view(text(2, 0, 0, &[("答", false)]));
     let generating = draw(&mut app).0;
-    assert!(app.tick_spinner(start + Duration::from_millis(240)));
-    let advanced = draw(&mut app).0;
-    assert!(advanced.find('╼').unwrap() > generating.find('╼').unwrap());
+    assert!(generating.contains("生成中 2s"), "{generating}");
+    // 10 秒落在第 83 与 84 个动画帧之间，计时增宽不能改变短线的往返周期。
+    let mut marker = |millis| {
+        let now = start + Duration::from_millis(millis);
+        app.tick_elapsed(now);
+        app.tick_spinner(now);
+        draw(&mut app).0.chars().position(|ch| ch == '╼').unwrap()
+    };
+    assert!(marker(9_960).abs_diff(marker(10_000)) <= 1);
     app.apply_view(entry_update(
         step(2, t, 0).sent().text("答").finished().entry(),
     ));
     app.refresh_submit_block();
-    assert_eq!(draw(&mut app).0, format!("── USER {}", "─".repeat(64)));
+    assert_eq!(draw(&mut app).0, format!("── USER {}", "─".repeat(72)));
 }
 
 /// 工具行在工具名后写截断的单行参数 JSON；成功行没有 `▸`，运行中带动态指示与“运行中”。

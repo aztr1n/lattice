@@ -138,7 +138,7 @@ pub(crate) enum TurnPhase {
     Cancelling,
 }
 
-/// statusline 的运行状态：只由视图推送与条目中已有的字段判定，无法可靠区分的情形归入 `Waiting`。
+/// Dock 标题线的运行状态：只由视图推送与条目中已有的字段判定，无法可靠区分的情形归入 `Waiting`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Activity {
     Ready,
@@ -216,9 +216,9 @@ pub(crate) struct App {
     pub(crate) phase: TurnPhase,
     /// 本客户端观察到这一轮开始的时刻；中途打开正在运行的会话时取打开时刻。
     running_since: Option<Instant>,
-    /// statusline 显示的已运行秒数，由应用循环每帧按 `running_since` 更新。
+    /// Dock 标题线显示的已运行秒数，由应用循环每帧按 `running_since` 更新。
     pub(crate) elapsed_secs: Option<u64>,
-    /// 运行中节流动态指示帧序号；空闲或离线时归零。
+    /// 运行期间累计的动画帧，指示符和往复短线各自按周期取用。空闲或离线时归零。
     pub(crate) spinner_frame: usize,
     /// 全局思考过程展开开关（`Ctrl+O` 切换）；默认折叠。
     pub(crate) reasoning_expanded: bool,
@@ -242,7 +242,7 @@ pub(crate) struct App {
     pub(crate) older_request: Option<OlderRequest>,
     clipboard_request: bool,
     pub(crate) copy_request: Option<crate::view::CopySelection>,
-    pub(crate) copy_notice: Option<(crate::view::CopyNotice, Instant)>,
+    pub(crate) copy_notice: Option<(&'static str, Instant)>,
     pub(crate) editor_request: Option<crate::editor::PreparedEdit>,
     staging: Option<Staging>,
     cancelling: bool,
@@ -1393,8 +1393,7 @@ impl App {
             self.running_since
                 .map(|since| {
                     let elapsed = now.saturating_duration_since(since);
-                    ((elapsed.as_millis() / SPINNER_INTERVAL.as_millis()) as usize)
-                        % crate::view::SPINNER_FRAMES.len()
+                    (elapsed.as_millis() / SPINNER_INTERVAL.as_millis()) as usize
                 })
                 .unwrap_or(0)
         } else {
@@ -1611,13 +1610,7 @@ impl App {
         now: Instant,
     ) {
         match result {
-            Ok(outcome) => {
-                let notice = match outcome {
-                    CopyOutcome::SystemClipboard => crate::view::CopyNotice::Confirmed(kind),
-                    CopyOutcome::Osc52(_) => crate::view::CopyNotice::Sent,
-                };
-                self.copy_notice = Some((notice, now));
-            }
+            Ok(outcome) => self.copy_notice = Some((kind.success_label(outcome), now)),
             Err(error) => self.push_status(clipboard_copy_failed_status(error)),
         }
     }

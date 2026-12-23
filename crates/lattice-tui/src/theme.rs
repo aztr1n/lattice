@@ -32,11 +32,10 @@ pub(crate) struct Palette {
     pub(crate) tool_err: Color,
     pub(crate) warn: Color,
     pub(crate) dim: Color,
-    /// statusline 底色与其上的文字、运行中与取消中的 phase。
     pub(crate) status_bg: Color,
     pub(crate) status_fg: Color,
-    pub(crate) status_running: Color,
-    pub(crate) status_cancel: Color,
+    pub(crate) completion_bg: Color,
+    pub(crate) completion_fg: Color,
     pub(crate) comment_anchor_bg: Color,
     pub(crate) comment_card_bg: Color,
     pub(crate) comment_tag_bg: Color,
@@ -62,8 +61,8 @@ pub(crate) const DARK: Palette = Palette {
     dim:               rgb(0x857f78), // warm-gray-8
     status_bg:         rgb(0x2c4267), // navy-11
     status_fg:         rgb(0xb8b3ae), // warm-gray-6
-    status_running:    rgb(0xb8c4fa), // iris-5
-    status_cancel:     rgb(0xf8958d), // signal-red-6
+    completion_bg:     rgb(0x333a7c), // iris-11
+    completion_fg:     rgb(0xf9faff), // iris-1
     comment_anchor_bg: rgb(0x1f254b), // iris-12
     comment_card_bg:   rgb(0x2b2825), // warm-gray-12
     comment_tag_bg:    rgb(0x5965ca), // iris-9
@@ -86,8 +85,8 @@ pub(crate) const LIGHT: Palette = Palette {
     dim:               rgb(0x777068), // warm-gray-9
     status_bg:         rgb(0xdee7f5), // navy-3
     status_fg:         rgb(0x665f58), // warm-gray-10
-    status_running:    rgb(0x4a54b2), // iris-10
-    status_cancel:     rgb(0xb21823), // signal-red-10
+    completion_bg:     rgb(0xdfe5fe), // iris-3
+    completion_fg:     rgb(0x1f254b), // iris-12
     comment_anchor_bg: rgb(0xdfe5fe), // iris-3
     comment_card_bg:   rgb(0xf4f3f2), // warm-gray-2
     comment_tag_bg:    rgb(0xccd5ff), // iris-4
@@ -221,19 +220,22 @@ mod tests {
                     );
                 }
             }
-            for (name, color, need) in [
-                ("statusline 文字", palette.status_fg, 4.5),
-                ("运行中 phase", palette.status_running, 4.5),
-                ("取消中 phase", palette.status_cancel, 4.5),
+            for (name, fg, bg) in [
+                ("statusline", palette.status_fg, palette.status_bg),
+                (
+                    "命令补全选中项",
+                    palette.completion_fg,
+                    palette.completion_bg,
+                ),
+                (
+                    "COMMENT 标签",
+                    palette.comment_tag_fg,
+                    palette.comment_tag_bg,
+                ),
             ] {
-                let ratio = contrast(color, palette.status_bg);
-                assert!(
-                    ratio >= need,
-                    "{name} 在 statusline 底色上对比度 {ratio:.2} 低于 {need}"
-                );
+                let ratio = contrast(fg, bg);
+                assert!(ratio >= 4.5, "{name} 文字对比度 {ratio:.2} 低于 4.5");
             }
-            let ratio = contrast(palette.comment_tag_fg, palette.comment_tag_bg);
-            assert!(ratio >= 4.5, "COMMENT 标签文字对比度 {ratio:.2} 低于 4.5");
             let ratio = contrast(palette.dim, palette.comment_card_bg);
             assert!(ratio >= 3.0, "评论卡片上的引文对比度 {ratio:.2} 低于 3");
         }
