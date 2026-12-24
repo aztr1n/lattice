@@ -28,19 +28,19 @@ use serde::ser::{
 use serde_json::{Value, ser::CompactFormatter};
 use thiserror::Error;
 
-/// Maximum JSON container nesting depth matching `serde_json`'s default recursion limit.
+/// 规范 JSON 容器最大嵌套深度，与 `serde_json` 默认递归上限保持一致。
 pub const MAX_CANONICAL_JSON_DEPTH: usize = 128;
 
-/// Error returned by streaming canonical JSON serialization.
+/// 流式规范 JSON 序列化返回的错误。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CanonicalJsonError {
-    /// Container nesting exceeded [`MAX_CANONICAL_JSON_DEPTH`].
-    #[error("canonical JSON nesting depth exceeded limit ({MAX_CANONICAL_JSON_DEPTH})")]
+    /// 容器嵌套深度超过 [`MAX_CANONICAL_JSON_DEPTH`]。
+    #[error("规范 JSON 嵌套深度超过上限（{MAX_CANONICAL_JSON_DEPTH}）")]
     RecursionLimitExceeded,
-    /// A map key did not serialize to a JSON string-compatible scalar.
-    #[error("canonical JSON map key must be a string")]
+    /// 映射键未能序列化为兼容 JSON 字符串的标量。
+    #[error("规范 JSON 映射键必须为字符串")]
     KeyMustBeString,
-    /// Underlying serializer or `Serialize` implementation error.
+    /// 底层序列化器或 `Serialize` 实现返回的错误。
     #[error("{0}")]
     Message(String),
 }
@@ -55,12 +55,11 @@ impl ser::Error for CanonicalJsonError {
 pub fn canonical_json(value: &Value) -> String {
     let mut out = Vec::new();
     write_value_bytes(value, &mut out);
-    String::from_utf8(out).expect("canonical JSON is valid UTF-8")
+    String::from_utf8(out).expect("规范 JSON 输出必定为有效 UTF-8")
 }
 
-/// Stream any `Serialize` value directly into `out` as canonical compact JSON
-/// with byte-order–sorted object keys and [`MAX_CANONICAL_JSON_DEPTH`] nesting
-/// protection.
+/// 将任意 `Serialize` 值直接流式写入 `out`，输出按键字节序排序的紧凑规范 JSON，
+/// 并施加 [`MAX_CANONICAL_JSON_DEPTH`] 嵌套深度保护。
 pub fn write_canonical_json<T: Serialize + ?Sized>(
     value: &T,
     out: &mut Vec<u8>,
@@ -69,8 +68,8 @@ pub fn write_canonical_json<T: Serialize + ?Sized>(
     value.serialize(&mut serializer)
 }
 
-/// Serialize any `Serialize` value directly into a canonical compact JSON byte
-/// buffer without constructing an intermediate `serde_json::Value` tree.
+/// 将任意 `Serialize` 值直接序列化为紧凑规范 JSON 字节缓冲区，
+/// 不构造中间 `serde_json::Value` 树。
 pub fn to_canonical_json_vec<T: Serialize + ?Sized>(
     value: &T,
 ) -> Result<Vec<u8>, CanonicalJsonError> {
@@ -103,12 +102,12 @@ fn write_value_bytes(value: &Value, out: &mut Vec<u8>) {
             }
             out.push(b']');
         }
-        // Null/bool/number/string: stream directly through serde_json's CompactFormatter.
+        // null/bool/number/string：直接通过 serde_json 的 CompactFormatter 流式写出。
         scalar => {
             let mut ser = serde_json::Serializer::with_formatter(&mut *out, CompactFormatter);
             scalar
                 .serialize(&mut ser)
-                .expect("writing a JSON scalar to Vec<u8> is infallible");
+                .expect("向 Vec<u8> 写入 JSON 标量不会失败");
         }
     }
 }
@@ -133,7 +132,7 @@ fn write_object_bytes(mut entries: Vec<(&str, &Value)>, out: &mut Vec<u8>) {
 fn write_object(entries: Vec<(&str, &Value)>, out: &mut String) {
     let mut buf = Vec::new();
     write_object_bytes(entries, &mut buf);
-    out.push_str(std::str::from_utf8(&buf).expect("canonical JSON is valid UTF-8"));
+    out.push_str(std::str::from_utf8(&buf).expect("规范 JSON 输出必定为有效 UTF-8"));
 }
 
 fn write_json_str(value: &str, out: &mut Vec<u8>) {
@@ -142,7 +141,7 @@ fn write_json_str(value: &str, out: &mut Vec<u8>) {
     let mut ser = serde_json::Serializer::with_formatter(out, CompactFormatter);
     value
         .serialize(&mut ser)
-        .expect("writing a JSON string to Vec<u8> is infallible");
+        .expect("向 Vec<u8> 写入 JSON 字符串不会失败");
 }
 
 struct CanonicalSerializer<'a> {
@@ -580,7 +579,7 @@ impl SerializeMap for CanonicalMapSerializer<'_> {
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
         let key_range = self.pending_key.take().ok_or_else(|| {
-            CanonicalJsonError::Message("serialize_value called before serialize_key".into())
+            CanonicalJsonError::Message("在 serialize_key 之前调用了 serialize_value".into())
         })?;
         let start = self.vals.len();
         let mut child = CanonicalSerializer {
@@ -955,12 +954,14 @@ mod tests {
             nil: None,
         };
 
-        let streamed = to_canonical_json_vec(&sample).expect("stream canonical");
-        let expected = canonical_json(&serde_json::to_value(&sample).expect("to_value"));
+        let streamed = to_canonical_json_vec(&sample).expect("流式规范 JSON 序列化应成功");
+        let expected = canonical_json(
+            &serde_json::to_value(&sample).expect("转换为 serde_json::Value 应成功"),
+        );
         assert_eq!(std::str::from_utf8(&streamed).unwrap(), expected);
 
         let mut prefixed = b"HDR:".to_vec();
-        write_canonical_json(&sample, &mut prefixed).expect("write into buffer");
+        write_canonical_json(&sample, &mut prefixed).expect("写入目标缓冲区应成功");
         assert_eq!(&prefixed[..4], b"HDR:");
         assert_eq!(std::str::from_utf8(&prefixed[4..]).unwrap(), expected);
     }
@@ -986,17 +987,21 @@ mod tests {
         }
 
         for (label, ok_val, too_deep_val) in [
-            ("array", nested_array(127), nested_array(128)),
-            ("object", nested_object(127), nested_object(128)),
+            ("数组", nested_array(127), nested_array(128)),
+            ("对象", nested_object(127), nested_object(128)),
         ] {
             let bytes = to_canonical_json_vec(&ok_val)
-                .unwrap_or_else(|err| panic!("{label} depth 127 should succeed: {err}"));
+                .unwrap_or_else(|err| panic!("{label} 127 层嵌套应序列化成功：{err}"));
             let parsed: Value = serde_json::from_slice(&bytes)
-                .unwrap_or_else(|err| panic!("{label} depth 127 must parse in serde_json: {err}"));
-            assert_eq!(parsed, ok_val, "{label} roundtrip");
+                .unwrap_or_else(|err| panic!("{label} 127 层嵌套应能被 serde_json 解析：{err}"));
+            assert_eq!(parsed, ok_val, "{label} 往返结果应一致");
 
-            let err = to_canonical_json_vec(&too_deep_val).expect_err("depth 128 must fail");
-            assert_eq!(err, CanonicalJsonError::RecursionLimitExceeded, "{label}");
+            let err = to_canonical_json_vec(&too_deep_val).expect_err("128 层嵌套必须失败");
+            assert_eq!(
+                err,
+                CanonicalJsonError::RecursionLimitExceeded,
+                "{label} 应返回递归深度超限错误"
+            );
         }
     }
 }

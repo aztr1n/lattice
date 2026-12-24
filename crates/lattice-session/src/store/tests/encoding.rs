@@ -479,7 +479,7 @@ fn streaming_encode_matches_value_canonical_and_enforces_depth_limit() {
     let assert_exact_canonical = |bytes: Vec<u8>, value: serde_json::Value, label: &str| {
         let mut expected = VERSION.to_be_bytes().to_vec();
         expected.extend_from_slice(lattice_conversation::canonical_json(&value).as_bytes());
-        assert_eq!(bytes, expected, "{label}");
+        assert_eq!(bytes, expected, "{label} 编码结果应与规范 JSON 一致");
     };
 
     assert_exact_canonical(
@@ -511,7 +511,7 @@ fn streaming_encode_matches_value_canonical_and_enforces_depth_limit() {
     for _ in 0..127 {
         at_limit = serde_json::Value::Array(vec![at_limit]);
     }
-    let encoded_ok = encode(&at_limit).expect("depth 127 must encode");
+    let encoded_ok = encode(&at_limit).expect("127 层嵌套必须能编码成功");
     assert_eq!(
         decode::<serde_json::Value>("test", "depth127", &encoded_ok).unwrap(),
         at_limit
@@ -545,7 +545,7 @@ fn decode_is_single_pass_without_reserialization() {
             _serializer: S,
         ) -> std::result::Result<S::Ok, S::Error> {
             SERIALIZE_CALLS.fetch_add(1, Ordering::SeqCst);
-            panic!("decode must not re-serialize decoded records");
+            panic!("decode 不得对已解码记录重新序列化");
         }
     }
 
@@ -603,7 +603,7 @@ fn non_roundtripping_float_tool_arguments_are_rejected_before_commit() {
                 ..
             }
         ),
-        "unexpected error: {err:?}"
+        "预期返回 StoreError::InvalidInput，实际得到：{err:?}"
     );
     assert!(before == records(&db));
 
