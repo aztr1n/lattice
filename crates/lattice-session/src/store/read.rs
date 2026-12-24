@@ -169,6 +169,20 @@ fn deserialize_log_attempt_progress<'de, D: serde::Deserializer<'de>>(
     }
 }
 
+// 扁平投影供 `list()` 末端节点使用：只取类型、轮次与进度，跳过正文与槽位。
+#[derive(serde::Deserialize)]
+struct TipNode {
+    kind: CountedNodeKind,
+    turn_id: Option<TurnId>,
+    progress: Option<StepProgress>,
+}
+
+enum LogStepTail {
+    None,
+    Executing(Vec<InvocationSlot>),
+    Finish(Option<close::FinishContent>),
+}
+
 // 扁平投影供 `log()` 使用：跳过 input、op、reply、slots 与 turn_start.config_digest。
 #[derive(serde::Deserialize)]
 struct LogNode {
@@ -744,22 +758,9 @@ impl SessionRead {
         let session = self
             .find_session(session_id)?
             .ok_or_else(|| missing("session", session_id))?;
-        let mut head = session.current;
-        let mut path = Vec::new();
-        while head != NodeId(0) {
-            let node: UsageNode = self.projected_node(session_id, head)?;
-            let parent = validate_usage_node(session_id, head, &node)?;
-            path.push((head, node));
-            head = parent;
-        }
-        path.reverse();
-        let path_total = UsageSummary::from_attempts(
-            path.iter()
-                .filter(|(_, node)| matches!(node.kind, CountedNodeKind::Step))
-                .flat_map(|(_, node)| node.attempts.iter().flatten().map(UsageAttempt::metering)),
-        );
         let table = self.tx.open_table(NODES).map_err(table_error)?;
-        let mut session_attempts = Vec::new();
+        let mut nodes_by_id = std::collections::HashMap::new();
+        let mut session_metering = Vec::new();
         for entry in table.range(
             node_key(session_id, NodeId(1)).as_slice()
                 ..=node_key(session_id, NodeId(u64::MAX)).as_slice(),
@@ -770,16 +771,32 @@ impl SessionRead {
             let bytes = attach_path(&self.path, payload("nodes", &key, value.value()))?;
             let node: UsageNode = serde_json::from_slice(bytes)
                 .map_err(|_| corrupt("nodes", &key, "invalid record encoding"))?;
-            validate_usage_node(session_id, id, &node)?;
+            let parent = validate_usage_node(session_id, id, &node)?;
             if matches!(node.kind, CountedNodeKind::Step) {
-                session_attempts.extend(
-                    node.attempts
-                        .ok_or_else(|| corrupt("nodes", &key, "missing step attempts"))?,
-                );
+                let attempts = node
+                    .attempts
+                    .as_ref()
+                    .ok_or_else(|| corrupt("nodes", &key, "Step 节点缺少 attempts"))?;
+                session_metering.extend(attempts.iter().map(UsageAttempt::metering));
             }
+            nodes_by_id.insert(id, (parent, node));
         }
-        let session_total =
-            UsageSummary::from_attempts(session_attempts.iter().map(UsageAttempt::metering));
+        let session_total = UsageSummary::from_attempts(session_metering);
+        let mut head = session.current;
+        let mut path = Vec::new();
+        while head != NodeId(0) {
+            let (parent, node) = nodes_by_id.remove(&head).ok_or_else(|| {
+                corrupt("nodes", &format!("{session_id}/{}", head.0), "缺少路径节点")
+            })?;
+            path.push((head, node));
+            head = parent;
+        }
+        path.reverse();
+        let path_total = UsageSummary::from_attempts(
+            path.iter()
+                .filter(|(_, node)| matches!(node.kind, CountedNodeKind::Step))
+                .flat_map(|(_, node)| node.attempts.iter().flatten().map(UsageAttempt::metering)),
+        );
         let mut nodes = path.into_iter().peekable();
         let mut turns = Vec::new();
         while let Some((node_id, node)) = nodes.next() {
@@ -1063,23 +1080,66 @@ impl SessionRead {
         let nodes = self.tx.open_table(NODES).map_err(table_error)?;
         let mut items = Vec::new();
         for entry in sessions.by_ref().take(limit) {
-            let (key, _) = entry?;
+            let (key, value) = entry?;
             let id = SessionId::parse(key.value())
                 .map_err(|_| corrupt("sessions", "key", "invalid id"))?;
-            let r = self.local(id, Selection::Session)?;
-            let unclosed_turn = r.unclosed_turn(id);
-            let s = r.sessions.get(&id).ok_or_else(|| missing("session", id))?;
-            let node_count = nodes
+            let s: SessionRecord = self.decode("sessions", key.value(), value.value())?;
+            if s.session_id != id {
+                return Err(corrupt(
+                    "sessions",
+                    key.value(),
+                    "会话键与记录中的 session_id 不一致",
+                ));
+            }
+            let Some((tip_key, tip_value)) = nodes
                 .range(
                     node_key(id, NodeId(0)).as_slice()..=node_key(id, NodeId(u64::MAX)).as_slice(),
                 )?
-                .try_fold(0u64, |n, entry| -> Result<u64> {
-                    entry?;
-                    next_sequence(n, "node count")
-                })?;
+                .next_back()
+                .transpose()?
+            else {
+                return Err(corrupt("nodes", &format!("{id}/0"), "缺少根节点"));
+            };
+            let (_, tip) = decode_node_key(tip_key.value())?;
+            if s.current > tip {
+                return Err(corrupt("sessions", key.value(), "会话的 current 节点缺失"));
+            }
+            let tip_key_str = format!("{id}/{}", tip.0);
+            let tip_bytes = attach_path(
+                &self.path,
+                payload("nodes", &tip_key_str, tip_value.value()),
+            )?;
+            let tip_node: TipNode = serde_json::from_slice(tip_bytes)
+                .map_err(|_| corrupt("nodes", &tip_key_str, "节点记录编码无效"))?;
+            let tip_err = || corrupt("nodes", &tip_key_str, "末端节点头部字段无效");
+            let unclosed_turn = match tip_node.kind {
+                CountedNodeKind::Root => {
+                    if tip != NodeId(0) || tip_node.turn_id.is_some() || tip_node.progress.is_some()
+                    {
+                        return Err(tip_err());
+                    }
+                    None
+                }
+                CountedNodeKind::Input | CountedNodeKind::ContextOp => {
+                    if tip == NodeId(0) || tip_node.turn_id.is_some() || tip_node.progress.is_some()
+                    {
+                        return Err(tip_err());
+                    }
+                    None
+                }
+                CountedNodeKind::Step => {
+                    if tip == NodeId(0) {
+                        return Err(tip_err());
+                    }
+                    let turn_id = tip_node.turn_id.ok_or_else(tip_err)?;
+                    let progress = tip_node.progress.ok_or_else(tip_err)?;
+                    (!progress.is_closed()).then_some(turn_id)
+                }
+            };
+            let node_count = next_sequence(tip.0, "node")?;
             items.push(SessionListRow {
                 session_id: id,
-                project_path: s.project_path.clone(),
+                project_path: s.project_path,
                 current: s.current,
                 node_count,
                 unclosed_turn,
@@ -1100,7 +1160,7 @@ impl SessionRead {
             .ok_or_else(|| missing("session", id))?;
         let current_agent = Some(self.session_settings(id)?.profile.agent_name);
         let table = self.tx.open_table(NODES).map_err(table_error)?;
-        let mut scanned: Vec<(NodeId, LogNode)> = Vec::new();
+        let mut scanned: Vec<(NodeId, LogNode, LogStepTail)> = Vec::new();
         for entry in table
             .range(node_key(id, NodeId(0)).as_slice()..=node_key(id, NodeId(u64::MAX)).as_slice())?
         {
@@ -1149,12 +1209,26 @@ impl SessionRead {
                     }
                 }
             }
-            scanned.push((n, node));
+            let tail = match node.progress.as_ref() {
+                Some(StepProgress::Executing) => {
+                    let projected: StepSlots = serde_json::from_slice(bytes)
+                        .map_err(|_| corrupt("nodes", &key_str, "节点记录编码无效"))?;
+                    LogStepTail::Executing(projected.slots)
+                }
+                Some(StepProgress::Closed {
+                    end: StepEnd::Finish,
+                }) => {
+                    let projected: StepFinishReply = serde_json::from_slice(bytes)
+                        .map_err(|_| corrupt("nodes", &key_str, "节点记录编码无效"))?;
+                    LogStepTail::Finish(projected.reply.map(|reply| reply.parts))
+                }
+                _ => LogStepTail::None,
+            };
+            scanned.push((n, node, tail));
         }
-        if scanned
-            .first()
-            .is_none_or(|(n, node)| *n != NodeId(0) || !matches!(node.kind, CountedNodeKind::Root))
-            || !scanned.iter().any(|(n, _)| *n == session.current)
+        if scanned.first().is_none_or(|(n, node, _)| {
+            *n != NodeId(0) || !matches!(node.kind, CountedNodeKind::Root)
+        }) || !scanned.iter().any(|(n, _, _)| *n == session.current)
         {
             return Err(corrupt(
                 "sessions",
@@ -1162,7 +1236,7 @@ impl SessionRead {
                 "session root or current node missing",
             ));
         }
-        let unclosed_turn = scanned.last().and_then(|(_, tip)| match tip.kind {
+        let unclosed_turn = scanned.last().and_then(|(_, tip, _)| match tip.kind {
             CountedNodeKind::Step if tip.progress.as_ref().is_some_and(|p| !p.is_closed()) => {
                 tip.turn_id
             }
@@ -1170,7 +1244,7 @@ impl SessionRead {
         });
 
         let mut nodes = Vec::with_capacity(scanned.len());
-        for (idx, (n, node)) in scanned.iter().enumerate() {
+        for (idx, (n, node, _)) in scanned.iter().enumerate() {
             let kind = match node.kind {
                 CountedNodeKind::Root => NodeKind::Root,
                 CountedNodeKind::Input => NodeKind::Input,
@@ -1191,7 +1265,7 @@ impl SessionRead {
                     .clone();
                 let mut last_idx = idx;
                 let mut expected_ord = 1u32;
-                while let Some((_, next)) = scanned.get(last_idx + 1) {
+                while let Some((_, next, _)) = scanned.get(last_idx + 1) {
                     if matches!(next.kind, CountedNodeKind::Step) && next.turn_id == Some(turn_id) {
                         if next.step_ordinal != Some(expected_ord) {
                             return Err(corrupt(
@@ -1208,7 +1282,7 @@ impl SessionRead {
                         break;
                     }
                 }
-                let (last_node_id, last_step) = &scanned[last_idx];
+                let (_, last_step, last_tail) = &scanned[last_idx];
                 let progress = last_step
                     .progress
                     .as_ref()
@@ -1217,29 +1291,17 @@ impl SessionRead {
                     .attempts
                     .as_ref()
                     .expect("已校验 Step 的 attempts");
-                let slots = if matches!(progress, StepProgress::Executing) {
-                    let projected: StepSlots = self.projected_node(id, *last_node_id)?;
-                    projected.slots
-                } else {
-                    Vec::new()
-                };
-                let finish_content = if matches!(
-                    progress,
-                    StepProgress::Closed {
-                        end: StepEnd::Finish
-                    }
-                ) {
-                    let projected: StepFinishReply = self.projected_node(id, *last_node_id)?;
-                    projected.reply.map(|reply| reply.parts)
-                } else {
-                    None
+                let (slots, finish_content) = match last_tail {
+                    LogStepTail::Executing(slots) => (slots.as_slice(), None),
+                    LogStepTail::Finish(finish_content) => (&[][..], *finish_content),
+                    LogStepTail::None => (&[][..], None),
                 };
                 let summary = close::summary_from_progress(
                     last_step.step_ordinal.expect("已校验 Step 的 step_ordinal"),
                     progress,
                     attempts.last().map(|a| &a.progress),
                     finish_content,
-                    &slots,
+                    slots,
                 )?;
                 Some(TurnLogSummary {
                     turn_id,
