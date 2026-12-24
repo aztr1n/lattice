@@ -31,6 +31,7 @@ use crossterm::event::{
     KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use lattice_local::{
     CancelStatus, Channel, ConfigureReply, ConfigureRequest, ConfigureSession, ConnectionStatus,
@@ -2498,6 +2499,19 @@ impl<'a> TerminalIo<'a> {
     }
 }
 
+fn draw_terminal(
+    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<impl std::io::Write>>,
+    app: &mut App,
+) -> std::io::Result<()> {
+    // 把尺寸变化、差量绘制和光标归位放在同一帧内。忽略同步指令的终端也先隐藏光标。
+    crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+    let draw = crossterm::queue!(terminal.backend_mut(), crossterm::cursor::Hide)
+        .and_then(|()| crate::view::draw(terminal, app));
+    // 写入途中出错也要尝试解除同步，保留最初的错误。
+    let end = crossterm::execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+    draw.and(end)
+}
+
 impl LoopIo for TerminalIo<'_> {
     fn next_event(&mut self) -> BoxFuture<'_, Option<std::io::Result<Event>>> {
         async move {
@@ -2510,7 +2524,7 @@ impl LoopIo for TerminalIo<'_> {
     }
 
     fn draw(&mut self, app: &mut App) -> anyhow::Result<()> {
-        self.terminal.draw(|f| crate::view::draw(f, app))?;
+        draw_terminal(&mut self.terminal, app)?;
         Ok(())
     }
 
@@ -2953,6 +2967,7 @@ fn enable_terminal_modes(writer: &mut impl std::io::Write, kitty: bool) -> std::
 
 fn restore_terminal_modes(writer: &mut impl std::io::Write, kitty: bool) -> std::io::Result<()> {
     // 每项独立尝试；形状恢复失败也不能跳过键盘/粘贴清理。
+    let cursor = crossterm::execute!(writer, crossterm::cursor::Show);
     let shape = crossterm::execute!(writer, crossterm::cursor::SetCursorStyle::DefaultUserShape);
     let paste = crossterm::execute!(writer, DisableBracketedPaste);
     let keyboard = if kitty {
@@ -2960,13 +2975,15 @@ fn restore_terminal_modes(writer: &mut impl std::io::Write, kitty: bool) -> std:
     } else {
         Ok(())
     };
-    shape.and(paste).and(keyboard)
+    cursor.and(shape).and(paste).and(keyboard)
 }
 
 #[rustfmt::skip]
 fn install_cleanup_panic_hook(kitty: bool) {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // 绘制中 panic 时，在交还终端、打印诊断之前解除同步。
+        let _ = crossterm::execute!(std::io::stdout(), EndSynchronizedUpdate);
         let _ = restore_terminal_modes(&mut std::io::stdout(), kitty);
         prev(info);
     }));
@@ -3013,6 +3030,102 @@ mod fixtures;
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    #[test]
+    fn streaming_frames_reveal_the_cursor_only_after_positioning() -> std::io::Result<()> {
+        use ratatui::backend::CrosstermBackend;
+        use ratatui::layout::Rect;
+        use ratatui::{Terminal, TerminalOptions, Viewport};
+
+        let mut app = test_app(true);
+        let turn = lattice_local::new_turn_id();
+        open_view(
+            &mut app,
+            head(2, Some(turn), true),
+            vec![user(1, turn, 1, "问题"), step(2, turn, 0).sent().entry()],
+        );
+        let mut output = Vec::new();
+        {
+            let viewport = Viewport::Fixed(Rect::new(0, 0, 80, 12));
+            let mut terminal = Terminal::with_options(
+                CrosstermBackend::new(&mut output),
+                TerminalOptions { viewport },
+            )?;
+            app.input.set_text("草稿");
+            draw_terminal(&mut terminal, &mut app)?;
+            let many_lines = (0..40).map(|i| format!("第 {i} 行\n")).collect::<String>();
+            app.apply_view(text(2, 0, 0, &[(&many_lines, false)]));
+            draw_terminal(&mut terminal, &mut app)?;
+            app.tick_spinner(Instant::now() + SPINNER_INTERVAL);
+            draw_terminal(&mut terminal, &mut app)?;
+            app.apply_builtin("/help");
+            draw_terminal(&mut terminal, &mut app)?;
+        }
+        let output = String::from_utf8(output).unwrap();
+        let mut remaining = output.as_str();
+        for i in 0..4 {
+            let (frame, rest) = remaining.split_once("\x1b[?2026l").expect("同步帧未结束");
+            remaining = rest;
+            assert!(
+                frame.starts_with("\x1b[?2026h\x1b[?25l"),
+                "第 {i} 帧应先隐藏光标"
+            );
+            if i == 3 {
+                assert!(!frame.contains("\x1b[?25h"), "帮助面板没有光标");
+            } else {
+                assert_eq!(frame.matches("\x1b[?25h").count(), 1);
+                assert!(frame.ends_with("\x1b[?25h"));
+                if i > 0 {
+                    assert!(frame.ends_with("\x1b[11;5H\x1b[?25h"), "光标应回到草稿末尾");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_frame_still_ends_the_synchronized_update() {
+        use ratatui::backend::CrosstermBackend;
+        use ratatui::layout::Rect;
+        use ratatui::{Terminal, TerminalOptions, Viewport};
+        use std::io::{self, Write};
+
+        #[derive(Default)]
+        struct FailFirstFlush {
+            bytes: Vec<u8>,
+            failed: bool,
+        }
+
+        impl Write for FailFirstFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if !self.failed {
+                    self.failed = true;
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            }
+        }
+
+        let mut output = FailFirstFlush::default();
+        let viewport = Viewport::Fixed(Rect::new(0, 0, 80, 12));
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(&mut output),
+            TerminalOptions { viewport },
+        )
+        .unwrap();
+        let error = draw_terminal(&mut terminal, &mut test_app(true)).unwrap_err();
+        drop(terminal);
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(
+            output.bytes.ends_with(b"\x1b[?2026l"),
+            "刷新失败后仍应解除同步"
+        );
+    }
+
     #[test]
     fn terminal_cleanup_restores_on_normal_error_and_panic_paths() {
         const PROBE: &str = "LATTICE_TUI_CLEANUP_PROBE";
@@ -3278,9 +3391,7 @@ mod tests {
         let screen = |app: &mut App, width, height| {
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| crate::view::draw(frame, app))
-                .unwrap();
+            crate::view::draw(&mut terminal, app).unwrap();
             (
                 buffer_text(terminal.backend().buffer()),
                 terminal.get_cursor_position().unwrap(),
@@ -3395,9 +3506,7 @@ mod tests {
         let screen = |app: &mut App| {
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 8)).unwrap();
-            terminal
-                .draw(|frame| crate::view::draw(frame, app))
-                .unwrap();
+            crate::view::draw(&mut terminal, app).unwrap();
             buffer_text(terminal.backend().buffer())
         };
         app.apply_builtin("/model");
@@ -3536,9 +3645,7 @@ mod tests {
     fn dock_title(app: &mut App) -> &'static str {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        terminal
-            .draw(|frame| crate::view::draw(frame, app))
-            .unwrap();
+        crate::view::draw(&mut terminal, app).unwrap();
         let screen = terminal
             .backend()
             .buffer()
@@ -3846,7 +3953,7 @@ mod tests {
 
         let render_screen = |app: &mut App| -> String {
             let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
-            terminal.draw(|f| crate::view::draw(f, app)).unwrap();
+            crate::view::draw(&mut terminal, app).unwrap();
             buffer_text(terminal.backend().buffer())
         };
 
@@ -3962,9 +4069,7 @@ mod tests {
         assert!(app.dock.message_id().is_none());
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
-        terminal
-            .draw(|frame| crate::view::draw(frame, &mut app))
-            .unwrap();
+        crate::view::draw(&mut terminal, &mut app).unwrap();
         let shown = buffer_text(terminal.backend().buffer());
         assert!(shown.contains("过滤：q"), "{shown}");
         assert_eq!(app.input.text(), "hidden draft");

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -197,7 +197,22 @@ pub(crate) enum SymbolKind {
     Cancelled,
 }
 
-pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
+pub(crate) fn draw<B: ratatui::backend::Backend>(
+    terminal: &mut ratatui::Terminal<B>,
+    app: &mut App,
+) -> Result<(), B::Error> {
+    // Frame::set_cursor_position 会先显示光标再移动。让 ratatui 在写完差量后保持隐藏，
+    // 等光标到达焦点才显示，避免终端把最后写入的位置当作动画起点。
+    let mut cursor = None;
+    terminal.draw(|frame| cursor = render(frame, app))?;
+    if let Some(position) = cursor {
+        terminal.set_cursor_position(position)?;
+        terminal.show_cursor()?;
+    }
+    Ok(())
+}
+
+fn render(frame: &mut Frame, app: &mut App) -> Option<Position> {
     let area = frame.area();
     app.term_width = area.width;
     app.term_height = area.height;
@@ -215,14 +230,14 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
 
     let dock_y = area.y.saturating_add(shown);
     let bottom_y = area.y.saturating_add(above);
-    draw_transcript(
+    let transcript_cursor = draw_transcript(
         frame,
         app,
         Rect::new(area.x, area.y, area.width, shown),
         content_w,
         &transcript,
     );
-    dock.render(frame, Rect::new(area.x, dock_y, area.width, dock_h));
+    let dock_cursor = dock.render(frame, Rect::new(area.x, dock_y, area.width, dock_h));
     if bottom_h > 0 {
         statusline::render(
             frame,
@@ -231,6 +246,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
             Rect::new(area.x, bottom_y, area.width, bottom_h),
         );
     }
+    dock_cursor.or(transcript_cursor)
 }
 
 /// 焦点在对话记录且不在编辑时，光标所在位置能做什么；显示在 statusline 的翻看提示位置。
@@ -1497,7 +1513,7 @@ fn draw_transcript(
     area: Rect,
     content_w: u16,
     transcript: &Transcript,
-) {
+) -> Option<Position> {
     let lines = &transcript.lines;
     let start = app.viewport.scroll().min(lines.len());
     let end = start
@@ -1515,9 +1531,13 @@ fn draw_transcript(
         let x = u16::try_from(col).unwrap_or(u16::MAX);
         let y = row.saturating_sub(start) as u16;
         if x < area.width {
-            frame.set_cursor_position((area.x.saturating_add(x), area.y.saturating_add(y)));
+            return Some(Position::new(
+                area.x.saturating_add(x),
+                area.y.saturating_add(y),
+            ));
         }
     }
+    None
 }
 
 fn joined_width<'a>(parts: impl Iterator<Item = &'a str>) -> usize {
@@ -1782,7 +1802,7 @@ mod tests {
         app.show_banner();
         app.input.set_text("typed");
         let mut terminal = Terminal::new(TestBackend::new(176, 50))?;
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        draw(&mut terminal, &mut app)?;
         let buffer = terminal.backend().buffer();
         // 右上角保持默认终端背景，不再铺侧栏底色。
         assert_eq!(buffer[(175, 0)].bg, Color::Reset, "宽屏不应渲染右侧栏");
@@ -1824,7 +1844,7 @@ mod tests {
             }));
             app.input.set_text("typed");
             let mut terminal = Terminal::new(TestBackend::new(width, height))?;
-            terminal.draw(|frame| draw(frame, &mut app))?;
+            draw(&mut terminal, &mut app)?;
         }
         Ok(())
     }
@@ -1857,7 +1877,7 @@ mod tests {
                     }
                 }
                 let mut terminal = Terminal::new(TestBackend::new(width, height))?;
-                terminal.draw(|frame| draw(frame, &mut app))?;
+                draw(&mut terminal, &mut app)?;
             }
         }
         Ok(())
@@ -1899,7 +1919,7 @@ mod tests {
         );
 
         let mut terminal = Terminal::new(TestBackend::new(content_w, 10))?;
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        draw(&mut terminal, &mut app)?;
         let after_pos = terminal.get_cursor_position()?;
         assert_eq!(
             after_pos.x,
@@ -1913,7 +1933,7 @@ mod tests {
             (1, 0),
             "标记前的光标应停在第二行标记起点"
         );
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        draw(&mut terminal, &mut app)?;
         let before_pos = terminal.get_cursor_position()?;
         assert_eq!(before_pos.x, 0, "终端光标在标记前应位于第二行第 0 列");
         assert_eq!(before_pos.y, after_pos.y, "标记前后的光标应位于同一视觉行");
@@ -1997,7 +2017,7 @@ mod tests {
         }
         for height in [10, 8, 6] {
             let mut terminal = Terminal::new(TestBackend::new(48, height))?;
-            terminal.draw(|frame| draw(frame, &mut app))?;
+            draw(&mut terminal, &mut app)?;
             let input_y = terminal.get_cursor_position()?.y;
             let buffer = terminal.backend().buffer();
             let row = input_y + 1;
@@ -2030,7 +2050,7 @@ mod tests {
         };
 
         let mut terminal = Terminal::new(TestBackend::new(80, 12))?;
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        draw(&mut terminal, &mut app)?;
         let buf = terminal.backend().buffer();
 
         // transcript 为空（shown = 0），Dock 从 y = 0 起绘：y = 0 空行，y = 1 标题线，y = 2 输入行 `/`，y = 3 首条候选 `/model`。
@@ -2076,7 +2096,7 @@ mod tests {
         );
 
         app.apply_action(crate::input::KeyAction::Down);
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        draw(&mut terminal, &mut app)?;
         let moved = terminal.backend().buffer();
         assert_eq!(moved[(0, 3)].bg, Color::Reset);
         assert_eq!(moved[(79, 4)].bg, highlight);
@@ -2084,7 +2104,7 @@ mod tests {
         // 继续输入 `/m` 筛选后，说明列保持固定列位不跳动。
         app.input.insert_char('m');
         app.completion.sync(&app.input);
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        draw(&mut terminal, &mut app)?;
         let filtered_buf = terminal.backend().buffer();
         assert_eq!(filtered_buf[(0, 3)].symbol(), "/");
         assert_eq!(
@@ -2096,7 +2116,7 @@ mod tests {
         // 输入不匹配任何本地 slash 命令的内容（如普通路径 `/etc/hosts`）时，标题切回 `── USER`。
         app.input.set_text("/etc/hosts");
         app.completion.sync(&app.input);
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        draw(&mut terminal, &mut app)?;
         assert!(
             row_text(terminal.backend().buffer(), 1).starts_with("── USER "),
             "文件路径等非 slash 命令输入应恢复 USER 标题"

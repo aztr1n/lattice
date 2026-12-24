@@ -504,9 +504,9 @@ impl<'a> Dock<'a> {
         rows.saturating_add(2).min(left.max(above / 2))
     }
 
-    pub(crate) fn render(&self, frame: &mut Frame, area: Rect) {
+    pub(crate) fn render(&self, frame: &mut Frame, area: Rect) -> Option<Position> {
         if area.is_empty() {
-            return;
+            return None;
         }
         // 补全尽量同时留出输入行和当前项。空间不足时先去空行，再去标题。
         let min_rows = match &self.top {
@@ -529,7 +529,10 @@ impl<'a> Dock<'a> {
         match &self.top {
             Module::Input(module) => module.render(frame, title, content),
             Module::Panel(module) => module.render(frame, title, content),
-            Module::Message(module) => module.render(frame, title, content),
+            Module::Message(module) => {
+                module.render(frame, title, content);
+                None
+            }
         }
     }
 }
@@ -559,7 +562,7 @@ impl InputModule<'_> {
         u16::try_from(input_rows.saturating_add(suggestion_rows)).unwrap_or(u16::MAX)
     }
 
-    fn render(&self, frame: &mut Frame, title: DockTitle, area: Rect) {
+    fn render(&self, frame: &mut Frame, title: DockTitle, area: Rect) -> Option<Position> {
         let (visual, cursor_row, cursor_col) = input_visual(self.input, area.width);
         let total_h = usize::from(area.height);
         let sugg_wanted = self.suggestions.as_ref().map_or(0, |s| s.height());
@@ -640,9 +643,8 @@ impl InputModule<'_> {
         }
         let y = cursor_row.saturating_sub(scroll) as u16;
         let x = cursor_col as u16;
-        if self.focused && y < area.height && x < area.width {
-            frame.set_cursor_position((area.x.saturating_add(x), area.y.saturating_add(y)));
-        }
+        (self.focused && y < area.height && x < area.width)
+            .then(|| Position::new(area.x.saturating_add(x), area.y.saturating_add(y)))
     }
 }
 
@@ -689,7 +691,7 @@ impl PanelModule<'_> {
         u16::try_from(rows.max(1)).unwrap_or(u16::MAX)
     }
 
-    fn render(&self, frame: &mut Frame, title: DockTitle, area: Rect) {
+    fn render(&self, frame: &mut Frame, title: DockTitle, area: Rect) -> Option<Position> {
         if let Panel::Help { lines, scroll } = self.panel {
             let wrapped = guide_lines(lines, area.width, Role::Assistant);
             let visible_h = usize::from(area.height);
@@ -717,7 +719,7 @@ impl PanelModule<'_> {
                 ),
                 area,
             );
-            return;
+            return None;
         }
         title.render(
             frame,
@@ -760,9 +762,8 @@ impl PanelModule<'_> {
         }
         frame.render_widget(Paragraph::new(shown), area);
         let row = if visible.is_empty() { 0 } else { selected + 1 };
-        if area.width > 0 && row < usize::from(area.height) {
-            frame.set_cursor_position((area.x, area.y.saturating_add(row as u16)));
-        }
+        (area.width > 0 && row < usize::from(area.height))
+            .then(|| Position::new(area.x, area.y.saturating_add(row as u16)))
     }
 }
 

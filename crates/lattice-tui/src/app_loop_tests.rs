@@ -126,9 +126,7 @@ fn draw_screen(app: &mut App) -> String {
         app.term_height,
     ))
     .unwrap();
-    terminal
-        .draw(|frame| crate::view::draw(frame, app))
-        .unwrap();
+    crate::view::draw(&mut terminal, app).unwrap();
     buffer_text(terminal.backend().buffer())
 }
 
@@ -1250,9 +1248,7 @@ fn running_enter_warns_and_preserves_input_and_drafts_while_commands_still_work(
 
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
-        terminal
-            .draw(|frame| crate::view::draw(frame, app))
-            .unwrap();
+        crate::view::draw(&mut terminal, app).unwrap();
         let before_screen = buffer_text(terminal.backend().buffer());
         assert!(
             !before_screen.contains("Enter 排队") && !before_screen.contains("排队已满"),
@@ -1268,9 +1264,7 @@ fn running_enter_warns_and_preserves_input_and_drafts_while_commands_still_work(
             "运行中按 Enter 不能提交"
         );
         assert_eq!(app.dock.message(), None, "挡下提交不弹出 Dock 消息");
-        terminal
-            .draw(|frame| crate::view::draw(frame, app))
-            .unwrap();
+        crate::view::draw(&mut terminal, app).unwrap();
         let blocked_screen = buffer_text(terminal.backend().buffer());
         assert!(
             blocked_screen.contains("本轮结束后才能提交 · Ctrl+C 取消")
@@ -1597,7 +1591,9 @@ struct Frame {
 fn frame(app: &App) -> Frame {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
     terminal
-        .draw(|frame| Dock::new(app).render(frame, frame.area()))
+        .draw(|frame| {
+            Dock::new(app).render(frame, frame.area());
+        })
         .unwrap();
     let panel = buffer_text(terminal.backend().buffer());
     Frame {

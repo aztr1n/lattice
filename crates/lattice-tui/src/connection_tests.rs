@@ -79,9 +79,7 @@ fn completed_warn_parks_in_dock_and_returns_once_to_transcript_on_escape() {
             .any(|line| line.trim() == format!("✓ {expected}"))
     );
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
-    terminal
-        .draw(|frame| crate::view::draw(frame, &mut app))
-        .unwrap();
+    crate::view::draw(&mut terminal, &mut app).unwrap();
     let screen = buffer_text(terminal.backend().buffer());
     assert!(screen.lines().any(|line| line.contains("── WARN ──")));
     assert!(
@@ -1952,9 +1950,7 @@ async fn running_dock_moves_only_the_rule_and_stops_when_the_turn_ends() {
     assert!(app.apply_action(KeyAction::Submit).is_none());
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
     let mut draw = |app: &mut App| {
-        terminal
-            .draw(|frame| crate::view::draw(frame, app))
-            .unwrap();
+        crate::view::draw(&mut terminal, app).unwrap();
         let screen = buffer_text(terminal.backend().buffer());
         let bottom = screen.lines().last().unwrap();
         for label in ["等待中", "生成中", "已就绪"] {
