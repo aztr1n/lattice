@@ -190,6 +190,7 @@ struct SseStreamState {
     body_stream: Pin<Box<dyn futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>,
     parser: ProtocolParser,
     client: Arc<TurnClient>,
+    generation: u64,
     buffer: Vec<u8>,
     scanned: usize,
     event_count: usize,
@@ -206,11 +207,13 @@ fn stream_sse_response(
     body_stream: BodyStream,
     parser: ProtocolParser,
     client: Arc<TurnClient>,
+    generation: u64,
 ) -> ProtocolStream {
     let state = SseStreamState {
         body_stream,
         parser,
         client,
+        generation,
         buffer: Vec::new(),
         scanned: 0,
         event_count: 0,
@@ -315,7 +318,7 @@ async fn deliver(
         .await
         .unwrap_or(false);
         if !complete {
-            state.client.forget();
+            state.client.forget_generation(state.generation);
         }
     }
     (event, state)
@@ -626,38 +629,144 @@ async fn read_error_body_capped(response: reqwest::Response) -> (String, bool) {
     (String::from_utf8_lossy(&body).into_owned(), false)
 }
 
-/// 地址固定后的 client 只在所属 Turn 与 endpoint 内复用。
+/// 网关级端点客户端默认 TTL：到期后重新执行公网 DNS 固定与客户端构建。
+pub(crate) const DEFAULT_CLIENT_TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone)]
+struct CachedClient {
+    client: reqwest::Client,
+    generation: u64,
+    created_at: tokio::time::Instant,
+}
+
+type InFlightBuild = tokio::sync::watch::Receiver<Option<Result<CachedClient, LlmError>>>;
+
 #[derive(Default)]
+struct TurnClientState {
+    cached: Option<CachedClient>,
+    in_flight: Option<InFlightBuild>,
+    next_generation: u64,
+    #[cfg(test)]
+    build_count: usize,
+}
+
+/// 按 `(ProviderId, base_url)` 槽位缓存地址固定后的 client，带 TTL、代际隔离与并发冷构建去重。
 pub(crate) struct TurnClient {
-    cached: Mutex<Option<reqwest::Client>>,
+    ttl: Duration,
+    state: Arc<Mutex<TurnClientState>>,
+}
+
+impl Default for TurnClient {
+    fn default() -> Self {
+        Self::new(DEFAULT_CLIENT_TTL)
+    }
 }
 
 impl TurnClient {
-    pub(crate) fn forget(&self) {
-        self.cached.lock().unwrap().take();
+    pub(crate) fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            state: Arc::new(Mutex::new(TurnClientState::default())),
+        }
+    }
+
+    /// 仅淘汰与失败请求匹配的那一代 client，避免晚到的失败淘汰已经重建的新代际。
+    pub(crate) fn forget_generation(&self, generation: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .cached
+            .as_ref()
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            state.cached = None;
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn is_cached(&self) -> bool {
-        self.cached.lock().unwrap().is_some()
+        self.state.lock().unwrap().cached.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap()
+            .cached
+            .as_ref()
+            .map(|entry| entry.generation)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build_count(&self) -> usize {
+        self.state.lock().unwrap().build_count
     }
 
     async fn get(
         &self,
         url: &str,
         roots: &[reqwest::Certificate],
-    ) -> Result<reqwest::Client, LlmError> {
-        if let Some(client) = self.cached.lock().unwrap().clone() {
-            return Ok(client);
-        }
-        let (url, roots) = (url.to_owned(), roots.to_vec());
-        let client = tokio::task::spawn_blocking(move || provider_client(&url, roots))
-            .await
-            .map_err(|_| LlmError::Config {
+    ) -> Result<CachedClient, LlmError> {
+        let mut rx = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(entry) = &state.cached {
+                if entry.created_at.elapsed() < self.ttl {
+                    return Ok(entry.clone());
+                }
+                state.cached = None;
+            }
+            if let Some(in_flight) = &state.in_flight {
+                in_flight.clone()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                state.in_flight = Some(rx.clone());
+                #[cfg(test)]
+                {
+                    state.build_count += 1;
+                }
+                let url = url.to_owned();
+                let roots = roots.to_vec();
+                let shared_state = Arc::clone(&self.state);
+                // 在独立任务中驱动阻塞构建，确保单个等待方被取消时不会卡死其他并发等待方。
+                tokio::spawn(async move {
+                    let built = tokio::task::spawn_blocking(move || provider_client(&url, roots))
+                        .await
+                        .map_err(|_| LlmError::Config {
+                            message: "provider client setup task failed".into(),
+                        })
+                        .and_then(|result| result);
+                    let outcome = {
+                        let mut state = shared_state.lock().unwrap();
+                        state.in_flight = None;
+                        match built {
+                            Ok(client) => {
+                                state.next_generation =
+                                    state.next_generation.wrapping_add(1).max(1);
+                                let entry = CachedClient {
+                                    client,
+                                    generation: state.next_generation,
+                                    created_at: tokio::time::Instant::now(),
+                                };
+                                state.cached = Some(entry.clone());
+                                Ok(entry)
+                            }
+                            Err(error) => Err(error),
+                        }
+                    };
+                    let _ = tx.send(Some(outcome));
+                });
+                rx
+            }
+        };
+        match rx.wait_for(Option::is_some).await {
+            Ok(guard) => guard
+                .as_ref()
+                .expect("wait_for 仅在构建结果就绪后返回")
+                .clone(),
+            Err(_) => Err(LlmError::Config {
                 message: "provider client setup task failed".into(),
-            })??;
-        *self.cached.lock().unwrap() = Some(client.clone());
-        Ok(client)
+            }),
+        }
     }
 }
 
@@ -897,12 +1006,14 @@ pub(crate) async fn dispatch(
             .map_err(|error| redact_error(error, &credentials))?
     };
 
-    let client = endpoint
+    let cached = endpoint
         .client
         .get(&url, endpoint.roots)
         .await
         .map_err(|error| redact_error(error, &credentials))?;
-    let mut req_builder = client
+    let generation = cached.generation;
+    let mut req_builder = cached
+        .client
         .post(&url)
         .header(reqwest::header::ACCEPT, ACCEPT)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -928,6 +1039,7 @@ pub(crate) async fn dispatch(
     let started = Instant::now();
     let mut guard = ForgetUnlessDone {
         client: endpoint.client.clone(),
+        generation,
         done: false,
     };
     let response = match req_builder.send().await {
@@ -968,7 +1080,12 @@ pub(crate) async fn dispatch(
         return Err(error);
     }
     let body_stream = response.bytes_stream();
-    let stream = stream_sse_response(Box::pin(body_stream), parser, endpoint.client.clone());
+    let stream = stream_sse_response(
+        Box::pin(body_stream),
+        parser,
+        endpoint.client.clone(),
+        generation,
+    );
     let log_provider = provider.clone();
     let log_request_id = request_id.clone();
     let input = Box::pin(stream.map(move |event| match event {
@@ -1046,10 +1163,11 @@ pub(crate) async fn dispatch(
 }
 
 /// 发送请求前开始守护 client；发送失败或被中止、错误正文未读完，以及 SSE 未交付
-/// `Done` 就结束、出错或被丢弃时，清空 Turn client，使下次请求重新解析并固定地址。
+/// `Done` 就结束、出错或被丢弃时，仅淘汰失败的那一代 client，使下次请求重新解析并固定地址。
 /// 完整读完错误正文或交付 `Done` 后解除守护。
 struct ForgetUnlessDone {
     client: Arc<TurnClient>,
+    generation: u64,
     done: bool,
 }
 
@@ -1062,7 +1180,7 @@ impl ForgetUnlessDone {
 impl Drop for ForgetUnlessDone {
     fn drop(&mut self) {
         if !self.done {
-            self.client.forget();
+            self.client.forget_generation(self.generation);
         }
     }
 }
@@ -2754,6 +2872,7 @@ mod tests {
                 Box::pin(stream::iter(chunks)),
                 ProtocolParser::new(Protocol::Interactions),
                 Arc::default(),
+                0,
             );
             let events: Vec<_> =
                 assemble_reply_stream(Some(origin.clone()), input, StreamControl::default())
@@ -2802,6 +2921,7 @@ mod tests {
             Box::pin(stream::iter([Ok(bytes::Bytes::from(raw))])),
             ProtocolParser::new(Protocol::Interactions),
             Arc::default(),
+            0,
         );
         assert!(input.collect::<Vec<_>>().await.is_empty());
     }
@@ -2823,6 +2943,7 @@ mod tests {
             Box::pin(stream::iter(chunks)),
             ProtocolParser::new(Protocol::Responses),
             Arc::default(),
+            0,
         );
         let events: Vec<_> = assemble_reply_stream(None, input, StreamControl::default())
             .collect()
@@ -2854,8 +2975,12 @@ mod tests {
                 }
             );
             let bytes = bytes::Bytes::from(vec![b' '; limit + 1]);
-            let input =
-                stream_sse_response(Box::pin(stream::iter([Ok(bytes)])), parser, Arc::default());
+            let input = stream_sse_response(
+                Box::pin(stream::iter([Ok(bytes)])),
+                parser,
+                Arc::default(),
+                0,
+            );
             let events: Vec<_> = input.collect().await;
             assert!(
                 matches!(&events[..], [ProtocolEvent::Failed(StreamStop::Provider(failure))] if !failure.retryable && failure.message.contains("buffer size exceeded"))
@@ -2889,6 +3014,7 @@ mod tests {
             body_stream: Box::pin(stream::empty()),
             parser: ProtocolParser::new(Protocol::ChatCompletions),
             client: Arc::default(),
+            generation: 0,
             buffer: Vec::new(),
             scanned: 0,
             event_count: 0,
@@ -2930,6 +3056,7 @@ mod tests {
             body_stream: Box::pin(stream::empty()),
             parser: ProtocolParser::new(Protocol::ChatCompletions),
             client: Arc::default(),
+            generation: 0,
             buffer: Vec::new(),
             scanned: 0,
             event_count: 0,

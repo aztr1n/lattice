@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use crate::auth::{AuthError, AuthStore, ChatgptAuth, Credentials, VertexAuth};
@@ -34,9 +35,84 @@ impl Configuration {
     }
 }
 
-/// 持有配置目录与给定的 TLS 根，按 Turn 创建连接句柄。
+/// 网关跨轮次缓存的端点槽位上限；超出时按 LRU 淘汰最久未使用的槽位。
+const DEFAULT_MAX_CACHED_CLIENTS: usize = 32;
+
+struct ClientCacheEntry {
+    client: Arc<TurnClient>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ClientCacheInner {
+    entries: BTreeMap<(ProviderId, String), ClientCacheEntry>,
+    access_seq: u64,
+}
+
+/// 跨轮次共享的有界端点客户端缓存，按 `(ProviderId, base_url)` 隔离并采用 LRU 淘汰。
+struct ClientCache {
+    max_entries: usize,
+    ttl: Duration,
+    inner: Mutex<ClientCacheInner>,
+}
+
+impl ClientCache {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            ttl,
+            inner: Mutex::new(ClientCacheInner::default()),
+        }
+    }
+
+    fn get_or_insert(&self, key: (ProviderId, String)) -> Arc<TurnClient> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.access_seq = inner.access_seq.wrapping_add(1);
+        let seq = inner.access_seq;
+        if let Some(entry) = inner.entries.get_mut(&key) {
+            entry.last_used = seq;
+            return Arc::clone(&entry.client);
+        }
+        if inner.entries.len() >= self.max_entries
+            && let Some(evict_key) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+        {
+            inner.entries.remove(&evict_key);
+        }
+        let client = Arc::new(TurnClient::new(self.ttl));
+        inner.entries.insert(
+            key,
+            ClientCacheEntry {
+                client: Arc::clone(&client),
+                last_used: seq,
+            },
+        );
+        client
+    }
+
+    #[cfg(test)]
+    fn get(&self, key: &(ProviderId, String)) -> Option<Arc<TurnClient>> {
+        self.inner
+            .lock()
+            .unwrap()
+            .entries
+            .get(key)
+            .map(|entry| Arc::clone(&entry.client))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inner.lock().unwrap().entries.len()
+    }
+}
+
+/// 持有配置目录、给定的 TLS 根与有界端点客户端缓存，按 Turn 创建连接句柄。
 pub struct RequestGateway {
     configuration: Arc<Configuration>,
+    clients: Arc<ClientCache>,
 }
 
 /// 没有可用根证书时对 https 端点的拒绝说明；http 端点不受影响。
@@ -58,6 +134,10 @@ impl RequestGateway {
                 #[cfg(test)]
                 metadata_url: None,
             }),
+            clients: Arc::new(ClientCache::new(
+                DEFAULT_MAX_CACHED_CLIENTS,
+                client::DEFAULT_CLIENT_TTL,
+            )),
         })
     }
 
@@ -151,11 +231,17 @@ impl RequestGateway {
         self
     }
 
-    /// 新句柄独占一轮的连接缓存；网关本身不跨 Turn 保存 client。
+    #[cfg(test)]
+    fn with_client_cache_limits(mut self, max_entries: usize, ttl: Duration) -> Self {
+        self.clients = Arc::new(ClientCache::new(max_entries, ttl));
+        self
+    }
+
+    /// 新句柄共享网关的有界端点客户端缓存，跨 Turn 按 `(ProviderId, base_url)` 复用连接。
     pub fn open_turn(&self) -> GatewayTurn {
         GatewayTurn {
             configuration: self.configuration.clone(),
-            clients: Mutex::default(),
+            clients: self.clients.clone(),
         }
     }
 }
@@ -224,7 +310,7 @@ impl From<PrepareError> for LlmError {
 /// provider 与 base_url 共同区分连接，凭据始终放在单次请求中。
 pub struct GatewayTurn {
     configuration: Arc<Configuration>,
-    clients: Mutex<BTreeMap<(ProviderId, String), Arc<TurnClient>>>,
+    clients: Arc<ClientCache>,
 }
 
 impl GatewayTurn {
@@ -259,11 +345,7 @@ impl GatewayTurn {
         })??;
         let client = self
             .clients
-            .lock()
-            .unwrap()
-            .entry((provider.id.clone(), provider.base_url.clone()))
-            .or_default()
-            .clone();
+            .get_or_insert((provider.id.clone(), provider.base_url.clone()));
         Ok(ResolvedRequest {
             configuration: self.configuration.clone(),
             provider,

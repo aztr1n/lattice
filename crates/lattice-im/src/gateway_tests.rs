@@ -2430,7 +2430,7 @@ async fn isolates_draft_ids_across_remounts_and_streams_throttled_keepalive_draf
     let _ = read_http_request(&mut sock1).await;
     sock1
         .write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -9454,7 +9454,7 @@ async fn streams_typing_and_thinking_draft_during_reasoning_stops_typing_on_firs
     let _ = read_http_request(&mut sock1).await;
     sock1
         .write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -9691,7 +9691,7 @@ async fn media_download_sends_typing_seamlessly_into_turn_rejections_emit_none_a
     // 首段含正文的草稿发出后停止 typing；此时再发一条普通消息命中 Busy，也不得触发多余 typing
     sock_img
         .write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -9804,7 +9804,7 @@ async fn renders_html_in_live_drafts_degrades_after_draft_rejection_and_recovers
 
     sock1
         .write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -9873,7 +9873,12 @@ async fn renders_html_in_live_drafts_degrades_after_draft_rejection_and_recovers
     let drafts = io.wait_draft_count(before + 1).await;
     assert_eq!(drafts[before].2, "");
     assert_eq!(io.sent_draft_kinds.lock().unwrap()[before], SentKind::Plain);
-    sock2.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+    sock2
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
     let delta = "data: {\"choices\":[{\"delta\":{\"content\":\"**降级草稿**\"},\"finish_reason\":null}]}\n\n";
     sock2
         .write_all(format!("{:X}\r\n{delta}\r\n", delta.len()).as_bytes())
