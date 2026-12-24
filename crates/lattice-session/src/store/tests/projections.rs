@@ -572,7 +572,7 @@ fn log_skips_entire_reply_for_non_finish_steps() {
 fn list_projection_handles_pagination_unclosed_turns_and_tip_only_reads() {
     let (_d, _l, db) = store();
 
-    // sid(1): root-only draft session
+    // sid(1): 仅含根节点的草稿会话
     let lock1 = db.try_lock_session(sid(1)).unwrap();
     db.create_session(
         &lock1,
@@ -583,7 +583,7 @@ fn list_projection_handles_pagination_unclosed_turns_and_tip_only_reads() {
     .unwrap();
     drop(lock1);
 
-    // sid(2): two closed turns => 5 nodes (root + 2*(input+step)), unclosed_turn = None
+    // sid(2): 两个已关闭轮次 => 5 个节点（Root + 2*(Input + Step)），unclosed_turn = None
     let lock2 = db.try_lock_session(sid(2)).unwrap();
     accept_prepared(&db, &lock2, accept(sid(2), tid(1))).unwrap();
     db.start_request(&lock2, key(tid(1), 0, 0), origin(), now())
@@ -605,11 +605,11 @@ fn list_projection_handles_pagination_unclosed_turns_and_tip_only_reads() {
     .unwrap();
     drop(lock2);
 
-    // sid(3): unclosed executing turn => 3 nodes, unclosed_turn = Some(tid(3))
+    // sid(3): 未关闭的执行中轮次 => 3 个节点，unclosed_turn = Some(tid(3))
     let (lock3, _calls) = running(&db, sid(3), tid(3), 1, 1);
     drop(lock3);
 
-    // sid(4): closed turn then rewound to NodeId(0) => 3 nodes, current = 0, unclosed_turn = None
+    // sid(4): 已关闭轮次后回退到 NodeId(0) => 3 个节点，current = 0，unclosed_turn = None
     let lock4 = db.try_lock_session(sid(4)).unwrap();
     accept_prepared(&db, &lock4, accept(sid(4), tid(4))).unwrap();
     db.start_request(&lock4, key(tid(4), 0, 0), origin(), now())
@@ -623,7 +623,7 @@ fn list_projection_handles_pagination_unclosed_turns_and_tip_only_reads() {
     db.rewind(&lock4, NodeId(0), &project(1), now()).unwrap();
     drop(lock4);
 
-    // Corrupt an intermediate node in sid(2) to verify list() only reads the tip node.
+    // 破坏 sid(2) 中的中间节点，验证 list() 只读取末端节点。
     db.edit_test_node(
         NodeRef {
             session_id: sid(2),
@@ -659,7 +659,7 @@ fn list_projection_handles_pagination_unclosed_turns_and_tip_only_reads() {
     assert_eq!(page2.items[1].unclosed_turn, None);
     drop(read);
 
-    // Corrupting the tip node's kind must be detected by list().
+    // 破坏末端节点的 kind 字段时，list() 必须检出损坏。
     db.edit_test_node(
         NodeRef {
             session_id: sid(3),
@@ -679,7 +679,7 @@ fn usage_single_pass_matches_linear_and_branched_sessions() {
     let (_d, _l, db) = store();
     let lock = db.try_lock_session(sid(1)).unwrap();
 
-    // Turn 1: nodes 1 (Input), 2 (Step 0)
+    // Turn 1: 节点 1（Input）、节点 2（Step 0）
     accept_prepared(&db, &lock, accept(sid(1), tid(1))).unwrap();
     db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
         .unwrap();
@@ -690,7 +690,7 @@ fn usage_single_pass_matches_linear_and_branched_sessions() {
     )
     .unwrap();
 
-    // Turn 2 on branch A: nodes 3 (Input), 4 (Step 0)
+    // 分支 A 上的 Turn 2: 节点 3（Input）、节点 4（Step 0）
     accept_prepared(&db, &lock, accept(sid(1), tid(2))).unwrap();
     db.start_request(&lock, key(tid(2), 0, 0), origin(), now())
         .unwrap();
@@ -711,7 +711,7 @@ fn usage_single_pass_matches_linear_and_branched_sessions() {
     assert_eq!(linear.path_total.output.known, Some(6));
     assert_eq!(linear.session_total, linear.path_total);
 
-    // Rewind to NodeId(2) and fork Turn 3 on branch B: nodes 5 (Input), 6 (Step 0)
+    // 回退到 NodeId(2) 并在分支 B 上分叉出 Turn 3: 节点 5（Input）、节点 6（Step 0）
     db.rewind(&lock, NodeId(2), &project(1), now()).unwrap();
     accept_prepared(&db, &lock, accept(sid(1), tid(3))).unwrap();
     db.start_request(&lock, key(tid(3), 0, 0), origin(), now())
@@ -737,7 +737,7 @@ fn usage_single_pass_matches_linear_and_branched_sessions() {
     assert_eq!(branched.session_total.input.known, Some(6));
     assert_eq!(branched.session_total.output.known, Some(9));
 
-    // Rewind to root: path_total is empty, session_total still counts all 3 attempts.
+    // 回退到根节点：path_total 为空，session_total 仍计入全部 3 次尝试。
     db.rewind(&lock, NodeId(0), &project(1), now()).unwrap();
     let at_root = db.begin_read().unwrap().usage(sid(1)).unwrap();
     assert_eq!(at_root.position, NodeId(0));
@@ -751,7 +751,7 @@ fn log_single_pass_covers_executing_finished_and_stopped_turns() {
     let (_d, _l, db) = store();
     let lock = db.try_lock_session(sid(1)).unwrap();
 
-    // Turn 1: multi-step (Step 0 Continue -> Step 1 Finish)
+    // Turn 1: 多步轮次（Step 0 Continue -> Step 1 Finish）
     accept_prepared(&db, &lock, accept(sid(1), tid(1))).unwrap();
     db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
         .unwrap();
@@ -776,7 +776,7 @@ fn log_single_pass_covers_executing_finished_and_stopped_turns() {
     )
     .unwrap();
 
-    // Turn 2: stopped during execution
+    // Turn 2: 执行期间停止
     accept_prepared(&db, &lock, accept(sid(1), tid(2))).unwrap();
     db.start_request(&lock, key(tid(2), 0, 0), origin(), now())
         .unwrap();
@@ -792,7 +792,7 @@ fn log_single_pass_covers_executing_finished_and_stopped_turns() {
     )
     .unwrap();
 
-    // Turn 3: still executing with a pending slot
+    // Turn 3: 仍处于执行中且存在待完成槽位
     accept_prepared(&db, &lock, accept(sid(1), tid(3))).unwrap();
     db.start_request(&lock, key(tid(3), 0, 0), origin(), now())
         .unwrap();
@@ -816,7 +816,7 @@ fn log_single_pass_covers_executing_finished_and_stopped_turns() {
         let detail = read.turn_detail(sid(1), turn_id).unwrap();
         assert_eq!(
             log_summary, detail.summary,
-            "log summary must match turn_detail for {turn_id}"
+            "log 摘要必须与 turn_detail 一致（turn_id={turn_id}）"
         );
     }
 }

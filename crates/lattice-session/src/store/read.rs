@@ -776,7 +776,7 @@ impl SessionRead {
                 let attempts = node
                     .attempts
                     .as_ref()
-                    .ok_or_else(|| corrupt("nodes", &key, "missing step attempts"))?;
+                    .ok_or_else(|| corrupt("nodes", &key, "Step 节点缺少 attempts"))?;
                 session_metering.extend(attempts.iter().map(UsageAttempt::metering));
             }
             nodes_by_id.insert(id, (parent, node));
@@ -786,11 +786,7 @@ impl SessionRead {
         let mut path = Vec::new();
         while head != NodeId(0) {
             let (parent, node) = nodes_by_id.remove(&head).ok_or_else(|| {
-                corrupt(
-                    "nodes",
-                    &format!("{session_id}/{}", head.0),
-                    "missing path node",
-                )
+                corrupt("nodes", &format!("{session_id}/{}", head.0), "缺少路径节点")
             })?;
             path.push((head, node));
             head = parent;
@@ -1089,7 +1085,11 @@ impl SessionRead {
                 .map_err(|_| corrupt("sessions", "key", "invalid id"))?;
             let s: SessionRecord = self.decode("sessions", key.value(), value.value())?;
             if s.session_id != id {
-                return Err(corrupt("sessions", key.value(), "key/value mismatch"));
+                return Err(corrupt(
+                    "sessions",
+                    key.value(),
+                    "会话键与记录中的 session_id 不一致",
+                ));
             }
             let Some((tip_key, tip_value)) = nodes
                 .range(
@@ -1098,15 +1098,11 @@ impl SessionRead {
                 .next_back()
                 .transpose()?
             else {
-                return Err(corrupt("nodes", &format!("{id}/0"), "missing root node"));
+                return Err(corrupt("nodes", &format!("{id}/0"), "缺少根节点"));
             };
             let (_, tip) = decode_node_key(tip_key.value())?;
             if s.current > tip {
-                return Err(corrupt(
-                    "sessions",
-                    key.value(),
-                    "session current node missing",
-                ));
+                return Err(corrupt("sessions", key.value(), "会话的 current 节点缺失"));
             }
             let tip_key_str = format!("{id}/{}", tip.0);
             let tip_bytes = attach_path(
@@ -1114,8 +1110,8 @@ impl SessionRead {
                 payload("nodes", &tip_key_str, tip_value.value()),
             )?;
             let tip_node: TipNode = serde_json::from_slice(tip_bytes)
-                .map_err(|_| corrupt("nodes", &tip_key_str, "invalid record encoding"))?;
-            let tip_err = || corrupt("nodes", &tip_key_str, "invalid tip node header");
+                .map_err(|_| corrupt("nodes", &tip_key_str, "节点记录编码无效"))?;
+            let tip_err = || corrupt("nodes", &tip_key_str, "末端节点头部字段无效");
             let unclosed_turn = match tip_node.kind {
                 CountedNodeKind::Root => {
                     if tip != NodeId(0) || tip_node.turn_id.is_some() || tip_node.progress.is_some()
@@ -1216,14 +1212,14 @@ impl SessionRead {
             let tail = match node.progress.as_ref() {
                 Some(StepProgress::Executing) => {
                     let projected: StepSlots = serde_json::from_slice(bytes)
-                        .map_err(|_| corrupt("nodes", &key_str, "invalid record encoding"))?;
+                        .map_err(|_| corrupt("nodes", &key_str, "节点记录编码无效"))?;
                     LogStepTail::Executing(projected.slots)
                 }
                 Some(StepProgress::Closed {
                     end: StepEnd::Finish,
                 }) => {
                     let projected: StepFinishReply = serde_json::from_slice(bytes)
-                        .map_err(|_| corrupt("nodes", &key_str, "invalid record encoding"))?;
+                        .map_err(|_| corrupt("nodes", &key_str, "节点记录编码无效"))?;
                     LogStepTail::Finish(projected.reply.map(|reply| reply.parts))
                 }
                 _ => LogStepTail::None,
