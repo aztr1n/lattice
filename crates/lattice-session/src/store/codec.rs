@@ -51,7 +51,7 @@ pub(super) fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     lattice_conversation::to_canonical_json_vec(value)
         .map_err(|_| invalid("record", "serialization failed"))
 }
-pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+pub(super) fn encode<T: Serialize + DeserializeOwned>(value: &T) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&VERSION.to_be_bytes());
     lattice_conversation::write_canonical_json(value, &mut out).map_err(|err| match err {
@@ -60,6 +60,10 @@ pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
         }
         _ => invalid("record", "serialization failed"),
     })?;
+    // 按最终记录（而非独立参数/结果）走同一单遍解码路径，确保递归深度与领域不变量/摘要校验在提交前通过。
+    // 编码失败仍是输入拒绝；persist 的未提交事务整体丢弃，不污染已存事实。
+    decode::<T>("record", "candidate", &out)
+        .map_err(|_| invalid("record", "encoded record exceeds decoding conditions"))?;
     Ok(out)
 }
 pub(super) fn split_version_header<'a>(

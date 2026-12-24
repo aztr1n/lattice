@@ -574,3 +574,67 @@ fn decode_is_single_pass_without_reserialization() {
     assert_eq!(DESERIALIZE_CALLS.load(Ordering::SeqCst), 1);
     assert_eq!(SERIALIZE_CALLS.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn non_roundtripping_float_tool_arguments_are_rejected_before_commit() {
+    let (_dir, layout, db) = store();
+    let lock = db.try_lock_session(sid(1)).unwrap();
+    accept_prepared(&db, &lock, accept(sid(1), tid(1))).unwrap();
+    db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
+        .unwrap();
+
+    // 1. 浮点数 0.12345678901234574 经 JSON 往返后会发生表示变化，导致重新解码时
+    //    BoundToolCall 的 arguments_digest 校验失败；encode 的单遍解码自检必须在提交前拒绝。
+    let mut bad_reply = reply(key(tid(1), 0, 0), 1);
+    let MessageSemantic::ToolCall { call } = &mut bad_reply.message.parts[1].semantic else {
+        unreachable!()
+    };
+    call.arguments = serde_json::from_str(r#"{"x":0.12345678901234574}"#).unwrap();
+
+    let before = records(&db);
+    let err = db
+        .register_calls(&lock, bad_reply, &[iid(1)], now())
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::InvalidInput {
+                field: "record",
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(before == records(&db));
+
+    // 关闭并重新打开数据库不应触发 Corruption。
+    drop(lock);
+    drop(db);
+    let db = SessionStore::open(&layout).unwrap();
+    assert!(before == records(&db));
+
+    // 2. 可稳定往返的浮点数 0.5 应正常登记调用，且关闭并重新打开数据库成功。
+    let lock = db.try_lock_session(sid(1)).unwrap();
+    let mut good_reply = reply(key(tid(1), 0, 0), 1);
+    let MessageSemantic::ToolCall { call } = &mut good_reply.message.parts[1].semantic else {
+        unreachable!()
+    };
+    let good_args: serde_json::Value = serde_json::from_str(r#"{"x":0.5}"#).unwrap();
+    call.arguments = good_args.clone();
+
+    let registered = db
+        .register_calls(&lock, good_reply, &[iid(1)], now())
+        .unwrap();
+    assert_eq!(registered.bindings.len(), 1);
+    let after = records(&db);
+
+    drop(lock);
+    drop(db);
+    let reopened = SessionStore::open(&layout).unwrap();
+    assert!(after == records(&reopened));
+    let content = node_at(&reopened, 2).step_content().unwrap();
+    let MessageSemantic::ToolCall { call } = &content.assistant.parts[1].semantic else {
+        unreachable!()
+    };
+    assert_eq!(call.arguments, good_args);
+}
