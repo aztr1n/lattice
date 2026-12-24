@@ -381,7 +381,6 @@ impl SessionStore {
             check_binding(session, &req.project_path)?;
             check_position(session, req.expected_position)?;
             let parent = session.current;
-            resolve_path_in_tx(tx, &path, s, parent)?;
             let node_id = r.next_node(s)?;
             let (context_input, blobs) = req.input.into_context_input(req.channel);
             write_blobs(tx, &path, &blobs)?;
@@ -686,7 +685,6 @@ impl SessionStore {
             }
             check_position(session, input.expected_position)?;
             let mut parent = session.current;
-            resolve_path_in_tx(tx, &path, s, parent)?;
             let stored = input.config.stored();
             let config_digest = stored
                 .digest()
