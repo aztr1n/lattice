@@ -56,6 +56,8 @@ pub(crate) struct StoreManager {
     pub(crate) creation_sync_probe: Mutex<Option<CreationSyncProbe>>,
     #[cfg(test)]
     pub(crate) upgrade_ops: Mutex<Option<Arc<dyn StoreUpgradeOps>>>,
+    #[cfg(test)]
+    pub(crate) blocking_dispatches: std::sync::atomic::AtomicU64,
 }
 
 pub(crate) enum UpgradeResult {
@@ -201,6 +203,8 @@ impl StoreManager {
             creation_sync_probe: Mutex::default(),
             #[cfg(test)]
             upgrade_ops: Mutex::default(),
+            #[cfg(test)]
+            blocking_dispatches: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -213,6 +217,11 @@ impl StoreManager {
             *self.state.lock().expect("store manager poisoned"),
             StoreState::Stopped { .. }
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blocking_dispatch_count(&self) -> u64 {
+        self.blocking_dispatches.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]

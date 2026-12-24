@@ -2968,3 +2968,175 @@ async fn second_stop_signal_during_drain_triggers_immediate_drain_timeout() {
         idle(&configured.backend).await;
     }
 }
+
+#[tokio::test]
+async fn watch_text_only_streaming_uses_async_fast_path_without_blocking_reads() {
+    use lattice_session::store::*;
+
+    const WATCHERS: usize = 16;
+    const TOKENS: usize = 200;
+
+    let (_dir, backend, client, task) = backend().await;
+    let sid = new_session_id();
+    let turn_id = seed_round(&backend, sid, true).await;
+    let sink = backend.observer(sid);
+    sink.emit(crate::turn::TurnEvent::TurnStarted {
+        turn: TurnRef {
+            session_id: sid,
+            turn_id,
+        },
+        input_nodes: vec![NodeId(1)],
+        start_node: NodeId(2),
+    });
+    let io = CoordinatorStoreIo::acquire_api(backend.open().await.unwrap(), sid)
+        .await
+        .unwrap();
+    let key = ModelAttemptKey {
+        turn_id,
+        model_step_ordinal: 0,
+        attempt_ordinal: 0,
+    };
+    let attempt_origin = AttemptOrigin {
+        protocol: AttemptProtocol::ChatCompletions,
+        provider_id: ProviderId::parse("local").unwrap(),
+    };
+    io.start_request(key, attempt_origin.clone()).await.unwrap();
+    sink.emit(crate::turn::TurnEvent::ModelStarted {
+        key,
+        origin: attempt_origin.clone(),
+        model: "test".into(),
+    });
+
+    // 建立 W 个并发 watch 订阅并消费初始 Head 与 Entry 帧，使全部订阅者进入纯文本就绪态。
+    let mut views = Vec::with_capacity(WATCHERS);
+    for _ in 0..WATCHERS {
+        let mut view = client.watch(sid).await.unwrap();
+        let mut saw_step = false;
+        while !saw_step {
+            let update = bounded(view.next()).await.unwrap().unwrap();
+            if matches!(
+                update,
+                ViewUpdate::Entry { ref entry } if entry.node() == NodeId(2)
+            ) {
+                saw_step = true;
+            }
+        }
+        views.push(view);
+    }
+
+    let expected_reasoning: String = (0..TOKENS)
+        .filter(|i| i % 2 == 0)
+        .map(|i| format!("r{i};"))
+        .collect();
+    let expected_text: String = (0..TOKENS)
+        .filter(|i| i % 2 == 1)
+        .map(|i| format!("t{i};"))
+        .collect();
+    let expected_total_bytes = expected_reasoning.len() + expected_text.len();
+
+    let api = backend.open().await.unwrap();
+    let blocking_before = backend.stores.blocking_dispatch_count();
+    let reads_before = api.store.begin_read_count();
+    let started = std::time::Instant::now();
+
+    let mut readers = Vec::with_capacity(WATCHERS);
+    for mut view in views {
+        let expected_reasoning = expected_reasoning.clone();
+        let expected_text = expected_text.clone();
+        readers.push(tokio::spawn(async move {
+            let mut got_reasoning = String::new();
+            let mut got_text = String::new();
+            let mut next_offset = 0usize;
+            while next_offset < expected_total_bytes {
+                let update = bounded(view.next()).await.unwrap().unwrap();
+                match update {
+                    ViewUpdate::Text(text) => {
+                        assert_eq!(text.node, NodeId(2), "纯文本帧应指向当前步骤节点");
+                        assert_eq!(text.attempt, 0, "纯文本帧应指向当前尝试序号");
+                        assert_eq!(text.offset, next_offset, "纯文本偏移必须连续且无重复");
+                        for segment in text.segments {
+                            match segment {
+                                TextSegment::Reasoning { text } => {
+                                    next_offset += text.len();
+                                    got_reasoning.push_str(&text);
+                                }
+                                TextSegment::Text { text } => {
+                                    next_offset += text.len();
+                                    got_text.push_str(&text);
+                                }
+                            }
+                        }
+                    }
+                    other => panic!("纯文本流式推送阶段不应收到非 Text 帧：{other:?}"),
+                }
+            }
+            assert_eq!(
+                got_reasoning, expected_reasoning,
+                "推理增量拼接必须完整一致"
+            );
+            assert_eq!(got_text, expected_text, "正文增量拼接必须完整一致");
+            view
+        }));
+    }
+
+    for i in 0..TOKENS {
+        if i % 2 == 0 {
+            sink.emit(crate::turn::TurnEvent::ReasoningDelta {
+                key,
+                content: format!("r{i};"),
+            });
+        } else {
+            sink.emit(crate::turn::TurnEvent::TokenDelta {
+                key,
+                content: format!("t{i};"),
+            });
+        }
+        tokio::task::yield_now().await;
+    }
+
+    let mut views = Vec::with_capacity(WATCHERS);
+    for reader in readers {
+        views.push(bounded(reader).await.unwrap());
+    }
+    let elapsed = started.elapsed();
+    let blocking_delta = backend.stores.blocking_dispatch_count() - blocking_before;
+    let reads_delta = api.store.begin_read_count() - reads_before;
+    eprintln!(
+        "watch_stream_metrics watchers={WATCHERS} tokens={TOKENS} blocking_dispatches={blocking_delta} begin_read_calls={reads_delta} elapsed_ms={:.3}",
+        elapsed.as_secs_f64() * 1000.0
+    );
+
+    assert_eq!(
+        blocking_delta, 0,
+        "纯文本令牌唤醒不应派发任何 SessionApi::blocking 任务"
+    );
+    assert_eq!(reads_delta, 0, "纯文本令牌唤醒不应打开任何 redb 读事务");
+
+    // 事务已提交 stop_attempt 但 ObserverSink::emit 尚未清除 state.attempt 时，
+    // 已有监听者在纯文本唤醒中也不得发出陈旧 Text 帧。
+    io.stop_attempt(AttemptStopped {
+        partial_text: None,
+        usage_kind: lattice_conversation::UsageCompleteness::Partial,
+        cost: None,
+        key,
+        origin: attempt_origin,
+        usage: None,
+        cause: StopCause::Cancelled,
+        retry_delay_ms: None,
+        diagnostic: Default::default(),
+    })
+    .await
+    .unwrap();
+    sink.emit(crate::turn::TurnEvent::TokenDelta {
+        key,
+        content: "stale".into(),
+    });
+    let late_check = tokio::time::timeout(Duration::from_millis(80), views[0].next()).await;
+    assert!(
+        late_check.is_err(),
+        "已提交结束的尝试在观察者清理前不得再向旧监听者发出 Text 帧"
+    );
+
+    drop((views, api, io));
+    finish(&backend, task).await;
+}
