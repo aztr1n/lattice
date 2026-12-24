@@ -484,8 +484,8 @@ fn prepare_provider(
         })?;
     let (availability, loaded_model) =
         crate::availability::model_availability(&provider, credentials.as_ref(), || {
-            let models = crate::metadata::Metadata::load(&directory).merge(&provider);
-            let model_meta = models.get(model_id);
+            let model_meta = crate::metadata::Metadata::load(&directory).model(&provider, model_id);
+            let model_meta = model_meta.as_ref();
             let limits = model_meta.and_then(|entry| entry.limit.as_ref());
             let output_limit = limits.and_then(|limit| limit.output);
             let input = model_meta.and_then(crate::metadata::Model::input_modalities);

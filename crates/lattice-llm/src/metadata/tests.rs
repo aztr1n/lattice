@@ -870,3 +870,246 @@ fn google_vertex_catalog_filters_out_third_party_provider_models() {
         "过滤后的 google-vertex 快照再次规范化应保持幂等"
     );
 }
+
+fn mark_cache_stable(dir: &Path) {
+    let path = dir.join("cache/models.json");
+    let stable_time = SystemTime::now() - Duration::from_secs(10);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(stable_time)
+        .unwrap();
+}
+
+#[test]
+fn stable_cache_is_parsed_once_and_reused_as_shared_arc() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("cache")).unwrap();
+    std::fs::write(dir.path().join("cache/models.json"), BUILTIN_SNAPSHOT_BYTES).unwrap();
+    mark_cache_stable(dir.path());
+
+    let first = Metadata::load(dir.path());
+    assert_eq!(
+        test_hooks::cache_parse_count(dir.path()),
+        1,
+        "稳定缓存文件首次加载应解析一次"
+    );
+    for _ in 0..10 {
+        let next = Metadata::load(dir.path());
+        assert!(
+            Arc::ptr_eq(&first.catalog, &next.catalog),
+            "未变更的稳定缓存应复用同一个 Arc<Catalog>"
+        );
+    }
+    assert_eq!(
+        test_hooks::cache_parse_count(dir.path()),
+        1,
+        "重复加载未变更的 cache/models.json 不得再次解析 JSON"
+    );
+}
+
+#[test]
+fn missing_unreadable_or_invalid_cache_shares_builtin_snapshot_without_cloning() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. 文件不存在
+    test_hooks::reset_model_clone_count();
+    let missing = Metadata::load(dir.path());
+    assert!(
+        Arc::ptr_eq(&missing.catalog, &BUILTIN_SNAPSHOT),
+        "缺少 cache/models.json 时应直接共享 BUILTIN_SNAPSHOT"
+    );
+    assert_eq!(
+        test_hooks::model_clone_count(),
+        0,
+        "回落 BUILTIN_SNAPSHOT 时不得克隆全部内置模型"
+    );
+
+    // 2. 路径是目录（不可读作文件）
+    std::fs::create_dir_all(dir.path().join("cache/models.json")).unwrap();
+    test_hooks::reset_model_clone_count();
+    let unreadable = Metadata::load(dir.path());
+    assert!(
+        Arc::ptr_eq(&unreadable.catalog, &BUILTIN_SNAPSHOT),
+        "cache/models.json 为目录时应直接共享 BUILTIN_SNAPSHOT"
+    );
+    assert_eq!(
+        test_hooks::model_clone_count(),
+        0,
+        "不可读回落时不得克隆内置模型"
+    );
+    std::fs::remove_dir(dir.path().join("cache/models.json")).unwrap();
+
+    // 3. 无效 JSON（稳定 mtime 下只尝试解析一次，后续命中共享回落结果）
+    std::fs::write(dir.path().join("cache/models.json"), "{invalid json").unwrap();
+    mark_cache_stable(dir.path());
+    test_hooks::reset_model_clone_count();
+    let invalid_first = Metadata::load(dir.path());
+    let invalid_second = Metadata::load(dir.path());
+    assert!(
+        Arc::ptr_eq(&invalid_first.catalog, &BUILTIN_SNAPSHOT)
+            && Arc::ptr_eq(&invalid_second.catalog, &BUILTIN_SNAPSHOT),
+        "无效 JSON 应回落共享 BUILTIN_SNAPSHOT"
+    );
+    assert_eq!(
+        test_hooks::model_clone_count(),
+        0,
+        "无效 JSON 回落时不得克隆内置模型"
+    );
+    assert_eq!(
+        test_hooks::cache_parse_count(dir.path()),
+        1,
+        "稳定 mtime 的无效 JSON 缓存不应重复触发解析"
+    );
+}
+
+#[test]
+fn single_model_lookup_matches_merge_without_cloning_sibling_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let metadata = Metadata::load(dir.path());
+    let builtin_openai = ProviderRegistry::builtins().get("openai").unwrap().clone();
+    let openai_ids: Vec<String> = metadata.merge(&builtin_openai).into_keys().collect();
+    assert!(
+        openai_ids.len() > 10,
+        "内置 openai 目录应包含足够多的同级模型以验证不发生全量克隆"
+    );
+    let catalog_only_id = &openai_ids[0];
+    let overridden_id = &openai_ids[1];
+
+    let registry = ProviderRegistry::parse(
+        "providers.toml",
+        &format!(
+            r#"
+[providers.openai.models."{overridden_id}"]
+context = 777777
+tools = false
+cost = {{ input = 12.5 }}
+
+[providers.openai.models.handwritten-only]
+output = 4096
+reasoning = true
+"#
+        ),
+    )
+    .unwrap();
+    let provider = registry.get("openai").unwrap();
+
+    // 对照：全量 merge 会克隆整个 openai 目录的模型。
+    test_hooks::reset_model_clone_count();
+    let merged = metadata.merge(provider);
+    let merge_clones = test_hooks::model_clone_count();
+    assert!(
+        merge_clones >= openai_ids.len(),
+        "全量 merge 应克隆全部同级模型，实际克隆 {merge_clones} 次"
+    );
+
+    // 1. 仅存在于 catalog 的模型：最多克隆目标模型 1 次。
+    test_hooks::reset_model_clone_count();
+    let catalog_only = metadata.model(provider, catalog_only_id);
+    assert_eq!(
+        test_hooks::model_clone_count(),
+        1,
+        "单模型查询 catalog 模型时不得克隆同级模型"
+    );
+    assert_eq!(
+        catalog_only.as_ref(),
+        merged.get(catalog_only_id),
+        "单模型查询结果应与全量 merge 完全一致"
+    );
+
+    // 2. catalog + 手写覆盖模型：最多克隆目标模型 1 次。
+    test_hooks::reset_model_clone_count();
+    let overridden = metadata.model(provider, overridden_id);
+    assert_eq!(
+        test_hooks::model_clone_count(),
+        1,
+        "单模型查询叠加手写覆盖时不得克隆同级模型"
+    );
+    assert_eq!(
+        overridden.as_ref(),
+        merged.get(overridden_id),
+        "叠加手写配置后的单模型查询结果应与全量 merge 完全一致"
+    );
+    assert_eq!(
+        overridden.as_ref().unwrap().tool_call,
+        Some(false),
+        "手写 tools = false 应生效"
+    );
+
+    // 3. 仅手写模型：0 次模型克隆，默认 tool_call = true。
+    test_hooks::reset_model_clone_count();
+    let handwritten_only = metadata.model(provider, "handwritten-only");
+    assert_eq!(
+        test_hooks::model_clone_count(),
+        0,
+        "仅手写模型查询不应克隆任何目录模型"
+    );
+    assert_eq!(
+        handwritten_only.as_ref(),
+        merged.get("handwritten-only"),
+        "仅手写模型的单模型查询结果应与全量 merge 完全一致"
+    );
+    assert_eq!(
+        handwritten_only.as_ref().unwrap().tool_call,
+        Some(true),
+        "未显式设置 tools 时默认 tool_call 应为 true"
+    );
+
+    // 4. 未知模型：返回 None 且 0 次克隆。
+    test_hooks::reset_model_clone_count();
+    assert_eq!(
+        metadata.model(provider, "does-not-exist"),
+        None,
+        "不存在的模型应返回 None"
+    );
+    assert_eq!(
+        test_hooks::model_clone_count(),
+        0,
+        "未知模型查询不得克隆任何模型"
+    );
+}
+
+#[test]
+fn equal_length_in_place_overwrite_takes_effect_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = ProviderRegistry::parse(
+        "providers.toml",
+        "[providers.custom]\nprotocol = 'chat-completions'\nbase_url = 'http://localhost:1/v1'\nauth = 'none'\ncatalog = 'live'\n",
+    )
+    .unwrap();
+    let provider = registry.get("custom").unwrap();
+    std::fs::create_dir_all(dir.path().join("cache")).unwrap();
+    let path = dir.path().join("cache/models.json");
+
+    let v1 = br#"{"live":{"models":{"m":{"id":"m","limit":{"output":11111}}}}}"#;
+    let v2 = br#"{"live":{"models":{"m":{"id":"m","limit":{"output":22222}}}}}"#;
+    let v3 = br#"{"live":{"models":{"m":{"id":"m","limit":{"output":33333}}}}}"#;
+    assert_eq!(v1.len(), v2.len(), "测试夹具需为严格等长内容");
+    assert_eq!(v2.len(), v3.len(), "测试夹具需为严格等长内容");
+
+    // 首次写入并标记为稳定，确认命中缓存。
+    std::fs::write(&path, v1).unwrap();
+    mark_cache_stable(dir.path());
+    let first = Metadata::load(dir.path()).model(provider, "m").unwrap();
+    assert_eq!(first.limit.unwrap().output, Some(11111));
+    assert_eq!(test_hooks::cache_parse_count(dir.path()), 1);
+
+    // 从稳定状态执行等长原地覆盖：下一次查询必须立即看到新值。
+    std::fs::write(&path, v2).unwrap();
+    let second = Metadata::load(dir.path()).model(provider, "m").unwrap();
+    assert_eq!(
+        second.limit.unwrap().output,
+        Some(22222),
+        "稳定缓存后等长原地覆盖应立即生效"
+    );
+
+    // 紧接着在近期修改窗口内再次等长原地覆盖：racy-mtime 保护应确保立即可见。
+    std::fs::write(&path, v3).unwrap();
+    let third = Metadata::load(dir.path()).model(provider, "m").unwrap();
+    assert_eq!(
+        third.limit.unwrap().output,
+        Some(33333),
+        "近期修改窗口内连续等长原地覆盖也应立即生效"
+    );
+}

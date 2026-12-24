@@ -179,7 +179,9 @@ pub(crate) async fn refresh_cancellable(
 ) -> Result<(), MetadataError> {
     let source = fetch_source(url, roots_der).await?;
     let snapshot = Catalog::filtered(&source, registry)?.to_json()?;
-    publish_cancellable(config_dir, "models.json", snapshot, cancel, persist).await
+    publish_cancellable(config_dir, "models.json", snapshot, cancel, persist).await?;
+    super::invalidate_catalog_cache(config_dir);
+    Ok(())
 }
 
 pub(super) fn persist(

@@ -4061,3 +4061,168 @@ async fn vertex_oauth_request_uses_current_token_and_quota_project() {
         "Vertex OAuth 请求不得附带 AI Studio 的 x-goog-api-key 头"
     );
 }
+
+#[test]
+fn benchmark_repeated_prepare_provider_and_estimate_at_finish_on_builtin_catalog() {
+    use std::time::{Duration, Instant, SystemTime};
+
+    let directory = private_dir();
+    let cache_dir = directory.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let cache_path = cache_dir.join("models.json");
+    std::fs::write(&cache_path, crate::metadata::BUILTIN_SNAPSHOT_BYTES).unwrap();
+    // 将 mtime 设为稳定过去时间，确保基准测试测的是文件稳定后的稳态路径。
+    let stable_time = SystemTime::now() - Duration::from_secs(10);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&cache_path)
+        .unwrap()
+        .set_modified(stable_time)
+        .unwrap();
+
+    std::fs::write(
+        directory.path().join("providers.toml"),
+        "[providers.bench]\nprotocol = 'chat-completions'\nbase_url = 'http://localhost:1/v1'\nauth = 'none'\ncatalog = 'openai'\n",
+    )
+    .unwrap();
+
+    let model_id = crate::metadata::Metadata::load(directory.path())
+        .merge(
+            crate::provider::config::ProviderRegistry::builtins()
+                .get("openai")
+                .unwrap(),
+        )
+        .into_iter()
+        .find(|(_, model)| model.cost.is_some())
+        .expect("内置 openai 目录应至少包含一个带价格的模型")
+        .0;
+    let model_ref = crate::ModelRef::parse(&format!("bench/{model_id}")).unwrap();
+    let target = ModelTarget {
+        model: model_ref.clone(),
+        effort: None,
+    };
+    let usage = crate::TokenUsage {
+        input: Some(1000),
+        output: Some(500),
+        cache_read: Some(200),
+        cache_write: Some(0),
+        reasoning: None,
+    };
+
+    const ITERATIONS: usize = 100;
+    let parses_before = crate::metadata::test_hooks::cache_parse_count(directory.path());
+    assert_eq!(parses_before, 1, "稳定目录文件在预热阶段应仅解析一次");
+    let start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let prepared = super::prepare_provider(
+            directory.path().to_path_buf(),
+            true,
+            &model_ref,
+            crate::EffortPolicy::Strict(None),
+        )
+        .expect("稳定目录上的 prepare_provider 应成功");
+        assert_eq!(prepared.target.model, model_ref);
+        let (kind, _) = super::cost::estimate_at_finish(directory.path(), &target, usage);
+        assert_eq!(kind, UsageCompleteness::Complete);
+    }
+    let elapsed = start.elapsed();
+    let parses_after = crate::metadata::test_hooks::cache_parse_count(directory.path());
+    let repeat_parses = parses_after - parses_before;
+    assert_eq!(
+        repeat_parses, 0,
+        "文件稳定时连续 100 次 prepare_provider 与 estimate_at_finish 重复解析次数必须为 0"
+    );
+    eprintln!(
+        "benchmark(100x prepare_provider + estimate_at_finish on 837-model catalog): elapsed={elapsed:?}, total_parses={parses_after}, repeat_parses={repeat_parses}"
+    );
+}
+
+#[tokio::test]
+async fn refresh_metadata_invalidates_cached_catalog_immediately() {
+    use std::time::{Duration, SystemTime};
+
+    let mut source = Server::start(true).await;
+    let directory = private_dir();
+    configure(
+        directory.path(),
+        "http://localhost:1/v1",
+        "anthropic-messages",
+        "none",
+    );
+    let config = directory.path().join("providers.toml");
+    let provider = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        config,
+        format!("{provider}catalog = 'refresh-cache-entry'\n"),
+    )
+    .unwrap();
+
+    // 写入初始稳定缓存并预热，使条目进入目录缓存。
+    let cache_dir = directory.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let cache_path = cache_dir.join("models.json");
+    std::fs::write(
+        &cache_path,
+        serde_json::to_vec(&serde_json::json!({
+            "refresh-cache-entry": {
+                "models": {
+                    "model-id": { "id": "model-id", "limit": { "output": 4096 } }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stable_time = SystemTime::now() - Duration::from_secs(10);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&cache_path)
+        .unwrap()
+        .set_modified(stable_time)
+        .unwrap();
+
+    let gateway = RequestGateway::new(directory.path().into(), vec![TLS.ca_der.clone()])
+        .unwrap()
+        .with_metadata_url(format!("{}/api.json", source.url));
+    let turn = gateway.open_turn();
+    let target = request("test").target;
+
+    let first = turn.resolve(&target).await.unwrap();
+    assert_eq!(first.output_limit, Some(4096));
+    let second = turn.resolve(&target).await.unwrap();
+    assert_eq!(second.output_limit, Some(4096));
+    assert_eq!(
+        crate::metadata::test_hooks::cache_parse_count(directory.path()),
+        1,
+        "刷新前稳定目录连续 resolve 应复用缓存且只解析一次"
+    );
+
+    // 通过 refresh_metadata 原子替换 cache/models.json，下一次 resolve 必须立即生效。
+    let updated = serde_json::json!({
+        "refresh-cache-entry": {
+            "models": {
+                "model-id": { "id": "model-id", "limit": { "output": 16384 } }
+            }
+        }
+    });
+    let body = serde_json::to_string(&updated).unwrap();
+    source.respond(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+        true,
+    );
+    gateway
+        .refresh_metadata(Arc::new(crate::MetadataRefreshControl::default()))
+        .await
+        .unwrap();
+    assert_eq!(source.next().await.path, "/v1/api.json");
+
+    let after = turn.resolve(&target).await.unwrap();
+    assert_eq!(
+        after.output_limit,
+        Some(16384),
+        "refresh_metadata 原子替换后下一次 resolve 应立即看到新目录"
+    );
+}

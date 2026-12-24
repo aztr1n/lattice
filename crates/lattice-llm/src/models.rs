@@ -75,9 +75,9 @@ pub fn model_supported_efforts(
             &providers_path,
         ));
     };
-    let models = Metadata::load(directory).merge(provider);
     let model_id = model.model().as_str();
-    supported_efforts(provider, model_id, models.get(model_id))
+    let model_meta = Metadata::load(directory).model(provider, model_id);
+    supported_efforts(provider, model_id, model_meta.as_ref())
 }
 
 /// 查询只读取当前注册表、元数据与凭据状态，不发起网络请求。
