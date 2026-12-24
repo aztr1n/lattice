@@ -1,6 +1,9 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
+//! Dock 的 statusline：分割线上一行写运行状态，分割线写栈顶模块的标签与提示、本轮用量、
+//! 全局提示与会话信息。标签与模块提示由模块给出，其余内容由 statusline 从 app 读取。
+
 use super::*;
 
 const USAGE: usize = 0;
@@ -13,83 +16,163 @@ const SESSION: usize = 5;
 /// 等宽字段的省略先后：上下文、本轮用量、档位、模型、session、agent。
 const TIE_ORDER: [usize; 6] = [CONTEXT, USAGE, EFFORT, MODEL, SESSION, AGENT];
 
-/// Dock 标题线上的会话信息：本轮用量紧跟标签，agent、模型、推理档位、上下文与 session 在右端。
-/// 对话记录的标题线不带会话信息。
-#[derive(Default)]
-pub(super) struct SessionInfo {
-    fields: [Option<Span<'static>>; 6],
+const CTRL_C_HINT: &str = "再按 Ctrl+C 退出";
+
+/// 栈顶模块交给 statusline 的标签与模块提示。
+pub(super) struct ModuleTitle {
+    pub(super) label: Span<'static>,
+    pub(super) hints: Vec<Span<'static>>,
 }
 
-impl SessionInfo {
-    pub(super) fn new(app: &App) -> Self {
-        let head = app.current_head();
-        Self {
-            fields: [
-                app.turn_usage.as_ref().and_then(format_turn).map(Span::raw),
-                (!head.agent.is_empty()).then(|| Span::raw(head.agent.clone()).bold()),
-                head.model
-                    .as_ref()
-                    .map(|model| Span::raw(model.to_string()).bold()),
-                head.effort.map(|effort| Span::raw(effort.to_string())),
-                app.context_tokens
-                    .map(|tokens| Span::raw(format_context(tokens))),
-                Some(Span::raw(session_field(app.session_id))),
-            ],
+pub(super) struct Statusline<'a> {
+    app: &'a App,
+    /// 焦点在对话记录时光标处的操作提示。
+    browse: Option<&'a str>,
+}
+
+impl<'a> Statusline<'a> {
+    /// 运行状态行与分割线各占一行。
+    pub(super) const ROWS: u16 = 2;
+
+    pub(super) fn new(app: &'a App, browse: Option<&'a str>) -> Self {
+        Self { app, browse }
+    }
+
+    /// 运行状态与分割线各画在 Dock 分给它们的一行；区域为空时不画。
+    pub(super) fn render(
+        &self,
+        frame: &mut Frame,
+        status: Rect,
+        divider: Rect,
+        title: ModuleTitle,
+    ) {
+        if !status.is_empty()
+            && let Some(line) = self.status(usize::from(status.width))
+        {
+            frame.render_widget(Paragraph::new(line), status);
+        }
+        if !divider.is_empty() {
+            let line = self.divider(title, usize::from(divider.width));
+            frame.render_widget(Paragraph::new(line), divider);
         }
     }
 
-    /// 本轮用量的填色片段，两端各留一格内边距。
-    pub(super) fn usage(&mut self) -> Option<Span<'static>> {
-        let usage = self.fields[USAGE].take()?;
-        Some(Span::styled(format!(" {} ", usage.content), info_style()))
-    }
-
-    pub(super) fn usage_width(&self) -> usize {
-        self.fields[USAGE]
-            .as_ref()
-            .map_or(0, |usage| usage.width().saturating_add(2))
-    }
-
-    /// 右端字段以 ` · ` 连接成一个填色片段，两端各留一格内边距。
-    pub(super) fn right(self) -> Vec<Span<'static>> {
-        let mut spans = Vec::new();
-        for field in self.fields.into_iter().skip(USAGE + 1).flatten() {
-            spans.push(Span::styled(
-                if spans.is_empty() { " " } else { " · " },
-                info_style(),
-            ));
-            spans.push(field.patch_style(info_style()));
-        }
-        if !spans.is_empty() {
-            spans.push(Span::styled(" ", info_style()));
-        }
-        spans
-    }
-
-    /// 填色片段与其后的 `──`。
-    pub(super) fn right_width(&self) -> usize {
-        let fields = self.fields[USAGE + 1..].iter().flatten();
-        let width = joined_width(fields.map(|span| span.content.as_ref()));
-        if width == 0 {
-            0
+    /// 分割线上一行的运行状态，空闲时为空。放不下时先省略指示符与秒数，再截断状态文字。
+    fn status(&self, width: usize) -> Option<Line<'static>> {
+        let activity = self.app.activity();
+        let label = match activity {
+            Activity::Ready => return None,
+            Activity::Waiting => "等待中",
+            Activity::Thinking => "思考中",
+            Activity::Generating => "生成中",
+            Activity::Calling => "调用中",
+            Activity::Retrying => "重试中",
+            Activity::Cancelling => "取消中",
+            Activity::Offline => "已离线",
+        };
+        let role = match activity {
+            Activity::Cancelling => Role::ToolErr,
+            Activity::Offline => Role::DimMeta,
+            _ => Role::User,
+        };
+        let text = match (activity, self.app.elapsed_secs) {
+            (Activity::Offline, _) => label.to_owned(),
+            (_, None) => format!("{} {label}", spinner(self.app)),
+            (_, Some(secs)) => format!("{} {label} {secs}s", spinner(self.app)),
+        };
+        let text = if display_width(&text) <= width {
+            text
         } else {
-            width.saturating_add(4)
-        }
+            truncate_display(label, width)
+        };
+        Some(Line::from(Span::styled(text, role_style(role).bold())))
     }
 
-    /// 省略显示宽度最大的字段；已无字段时返回 false。
-    pub(super) fn drop_widest(&mut self) -> bool {
-        let widest = TIE_ORDER
-            .iter()
-            .rev()
-            .filter_map(|&index| {
-                self.fields[index]
-                    .as_ref()
-                    .map(|span| (index, span.width()))
-            })
-            .max_by_key(|&(_, width)| width);
-        widest.map(|(index, _)| self.fields[index] = None).is_some()
+    /// 分割线。放不下时先按显示宽度从宽到窄整项省略会话信息，其余取舍见 [`TitleLine::line`]。
+    fn divider(&self, title: ModuleTitle, width: usize) -> Line<'static> {
+        let mut hints = title.hints;
+        hints.extend(self.hints());
+        let mut fields = self.fields();
+        let parts = |fields: &[Option<Span<'static>>; 6]| TitleLine {
+            label: title.label.clone(),
+            lead: fields[USAGE]
+                .as_ref()
+                .map(|usage| Span::styled(format!(" {} ", usage.content), info_style())),
+            hints: hints.clone(),
+            tail: info_segment(&fields[USAGE + 1..]),
+        };
+        while parts(&fields).width() > width && drop_widest(&mut fields) {}
+        parts(&fields).line(width)
     }
+
+    /// 本轮用量、agent、模型、推理档位、上下文与 session。
+    fn fields(&self) -> [Option<Span<'static>>; 6] {
+        let app = self.app;
+        let head = app.current_head();
+        [
+            app.turn_usage.as_ref().and_then(format_turn).map(Span::raw),
+            (!head.agent.is_empty()).then(|| Span::raw(head.agent.clone()).bold()),
+            head.model
+                .as_ref()
+                .map(|model| Span::raw(model.to_string()).bold()),
+            head.effort.map(|effort| Span::raw(effort.to_string())),
+            app.context_tokens
+                .map(|tokens| Span::raw(format_context(tokens))),
+            Some(Span::raw(session_field(app.session_id))),
+        ]
+    }
+
+    /// 排在模块提示之后的翻看提示与退出提示。
+    fn hints(&self) -> Vec<Span<'static>> {
+        let app = self.app;
+        let mut hints = Vec::new();
+        // 翻看提示、复制回执与浏览光标处的操作提示合为一个字段。
+        let mut browse = Vec::new();
+        let below = app.viewport.hidden_below();
+        if !app.viewport.following() && below > 0 {
+            browse.push(format!("↓ {below} 行"));
+        }
+        let copied = app
+            .copy_notice
+            .and_then(|(label, then)| (then.elapsed() <= CTRL_C_WINDOW).then_some(label));
+        if let Some(text) = copied.or(self.browse) {
+            browse.push(text.to_owned());
+        }
+        if !browse.is_empty() {
+            hints.push(Span::raw(browse.join(" · ")));
+        }
+        if app
+            .last_ctrl_c
+            .is_some_and(|then| then.elapsed() <= CTRL_C_WINDOW)
+        {
+            hints.push(Span::raw(CTRL_C_HINT).bold());
+        }
+        hints
+    }
+}
+
+/// 会话信息以 ` · ` 连接成一个填色片段，两端各留一格内边距；没有字段时为空。
+fn info_segment(fields: &[Option<Span<'static>>]) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for field in fields.iter().flatten() {
+        let gap = if spans.is_empty() { " " } else { " · " };
+        spans.push(Span::styled(gap, info_style()));
+        spans.push(field.clone().patch_style(info_style()));
+    }
+    if !spans.is_empty() {
+        spans.push(Span::styled(" ", info_style()));
+    }
+    spans
+}
+
+/// 省略显示宽度最大的字段；已无字段时返回 false。
+fn drop_widest(fields: &mut [Option<Span<'static>>; 6]) -> bool {
+    let widest = TIE_ORDER
+        .iter()
+        .rev()
+        .filter_map(|&index| fields[index].as_ref().map(|span| (index, span.width())))
+        .max_by_key(|&(_, width)| width);
+    widest.map(|(index, _)| fields[index] = None).is_some()
 }
 
 /// SessionId 只显示前 8 个字符，从启动起就显示。
@@ -212,9 +295,16 @@ mod tests {
         })
     }
 
+    fn divider(app: &App, hints: &[Span<'static>], width: usize) -> Line<'static> {
+        let title = ModuleTitle {
+            label: title_label("PROMPT", Role::User),
+            hints: hints.to_vec(),
+        };
+        Statusline::new(app, None).divider(title, width)
+    }
+
     fn line(app: &App, hints: &[Span<'static>], width: usize) -> String {
-        let label = title_label("PROMPT", Role::User);
-        title_line(label, hints, SessionInfo::new(app), width).to_string()
+        divider(app, hints, width).to_string()
     }
 
     #[test]
@@ -227,7 +317,7 @@ mod tests {
         ));
         let wide = line(&app, &[], 200);
         assert!(wide.contains(" a · mmm · low · 11111111 ──"), "{wide}");
-        assert!(!wide.contains("ppp"), "标题线不显示提供商：{wide}");
+        assert!(!wide.contains("ppp"), "statusline 不显示提供商：{wide}");
         // 先省略最宽的 session，再在等宽的档位与模型中先省略档位。
         let narrow = line(&app, &[], 27);
         assert!(narrow.ends_with(" a · mmm ──"), "{narrow}");
@@ -468,12 +558,7 @@ mod tests {
         let mut app = super::super::tests::test_app();
         app.apply_view(test_head("a", Some("mmm"), None));
         app.turn_usage = Some(summary([]));
-        let line = title_line(
-            title_label("PROMPT", Role::User),
-            &[Span::raw("提示")],
-            SessionInfo::new(&app),
-            60,
-        );
+        let line = divider(&app, &[Span::raw("提示")], 60);
         assert_eq!(
             line.to_string(),
             format!(
@@ -501,6 +586,35 @@ mod tests {
             .collect();
         assert_eq!(info, " a · mmm · 11111111 ");
         assert_eq!(spans.last().unwrap().content, "──");
+    }
+
+    #[test]
+    fn status_line_fits_narrow_widths_and_offline_stops_the_clock() {
+        let mut app = super::super::tests::test_app();
+        assert!(
+            Statusline::new(&app, None).status(80).is_none(),
+            "空闲时不显示运行状态"
+        );
+        app.phase = crate::app::TurnPhase::Cancelling;
+        app.elapsed_secs = Some(12);
+        let cancelling = Statusline::new(&app, None).status(60).unwrap();
+        assert_eq!(cancelling.to_string(), "⠋ 取消中 12s");
+        assert_eq!(
+            cancelling.spans[0].style.fg,
+            Some(crate::theme::palette().tool_err)
+        );
+        assert_eq!(
+            Statusline::new(&app, None).status(10).unwrap().to_string(),
+            "取消中"
+        );
+        for width in 0..=20 {
+            assert!(Statusline::new(&app, None).status(width).unwrap().width() <= width);
+        }
+        app.connected = false;
+        assert_eq!(
+            Statusline::new(&app, None).status(60).unwrap().to_string(),
+            "已离线"
+        );
     }
 
     #[tokio::test(start_paused = true)]

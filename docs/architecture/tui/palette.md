@@ -51,7 +51,7 @@ else:
 
 | 填充面 | 深色 | 浅色 | 文字 |
 | --- | --- | --- | --- |
-| 信息：Dock 标题线上的本轮用量与会话信息；agent、`CONTEXT · <channel>`、`HELP`、`MODEL`、`EFFORT` 标签 | navy-11 `#2c4267` | navy-3 `#dee7f5` | 深色 warm-gray-6 `#b8b3ae`，浅色 warm-gray-10 `#665f58`；标签、agent 与模型加粗 |
+| 信息：statusline 上的本轮用量与会话信息；agent、`CONTEXT · <channel>`、`HELP`、`MODEL`、`EFFORT` 标签 | navy-11 `#2c4267` | navy-3 `#dee7f5` | 深色 warm-gray-6 `#b8b3ae`，浅色 warm-gray-10 `#665f58`；标签、agent 与模型加粗 |
 | 内联补全选中项 | iris-11 `#333a7c` | iris-3 `#dfe5fe` | 命令与说明使用深色 iris-1 `#f9faff`、浅色 iris-12 `#1f254b` |
 | 评论锚点 | iris-12 `#1f254b` | iris-3 `#dfe5fe` | 文字保留原前景色 |
 | 评论卡片 | warm-gray-12 `#2b2825` | warm-gray-2 `#f4f3f2` | 正文 Assistant，引文与右端状态 DimMeta |

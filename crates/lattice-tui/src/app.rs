@@ -139,7 +139,7 @@ pub(crate) enum TurnPhase {
     Cancelling,
 }
 
-/// Dock 标题线的运行状态：只由视图推送与条目中已有的字段判定，无法可靠区分的情形归入 `Waiting`。
+/// statusline 的运行状态：只由视图推送与条目中已有的字段判定，无法可靠区分的情形归入 `Waiting`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Activity {
     Ready,
@@ -217,7 +217,7 @@ pub(crate) struct App {
     pub(crate) phase: TurnPhase,
     /// 本客户端观察到这一轮开始的时刻；中途打开正在运行的会话时取打开时刻。
     running_since: Option<Instant>,
-    /// Dock 标题线显示的已运行秒数，由应用循环每帧按 `running_since` 更新。
+    /// statusline 显示的已运行秒数，由应用循环每帧按 `running_since` 更新。
     pub(crate) elapsed_secs: Option<u64>,
     /// 运行期间累计的动画帧，指示符按周期取用。空闲或离线时归零。
     pub(crate) spinner_frame: usize,
@@ -307,7 +307,7 @@ pub(crate) struct App {
     pub(crate) last_ctrl_c: Option<Instant>,
     /// 有评论草稿时第一次 `/quit` 或 Ctrl+D 的时刻；两秒内再次执行才退出。
     pub(crate) last_quit: Option<Instant>,
-    /// 按 Enter 被挡下后，输入区标题线右端提示的原因；挡下的条件解除时清空。
+    /// 按 Enter 被挡下后，statusline 上输入区提示的原因；挡下的条件解除时清空。
     pub(crate) submit_blocked: Option<SubmitBlock>,
     pub(crate) should_quit: bool,
     pub(crate) term_width: u16,
@@ -705,10 +705,7 @@ impl App {
                 }
                 DockIntent::ClosePanel => self.dock.close_panel(),
                 DockIntent::EditPanel(action) => {
-                    let dock_h = Dock::new(self).height(width, lines.len());
-                    let spacer = u16::from(dock_h >= 3);
-                    let title_h = u16::from(dock_h >= 2);
-                    let visible_rows = usize::from(dock_h.saturating_sub(spacer + title_h));
+                    let visible_rows = Dock::new(self).module_rows(width, lines.len());
                     self.dock.edit_panel(action, width, visible_rows);
                 }
                 DockIntent::Choose(choice) => {
