@@ -1,9 +1,9 @@
 // Copyright 2026 Ast Rin
 // SPDX-License-Identifier: Apache-2.0
 
-//! Reproducible benchmark for store opening (`SessionStore::open` vs `SessionStore::open_fast`)
-//! and session read paths (`SessionRead::list`, `SessionRead::usage`, `SessionRead::log`)
-//! on a multi-session fixture containing hundreds of nodes.
+//! Reproducible benchmark for session read paths (`SessionRead::list`,
+//! `SessionRead::usage`, `SessionRead::log`) on a multi-session fixture
+//! containing hundreds of nodes.
 
 use std::time::{Duration, Instant};
 
@@ -237,16 +237,7 @@ fn run_suite(label: &str, session_count: usize, turns_per_session: usize, list_l
     let nodes_per_session = 1 + turns_per_session * 2;
     let listed = session_count.min(list_limit);
 
-    let strict_open_avg = bench(|| {
-        let store = SessionStore::open(&layout).expect("strict open");
-        std::hint::black_box(&store);
-    });
-    let fast_open_avg = bench(|| {
-        let store = SessionStore::open_fast(&layout).expect("fast open");
-        std::hint::black_box(&store);
-    });
-
-    let store = SessionStore::open_fast(&layout).expect("open store for read benchmarks");
+    let store = SessionStore::open(&layout).expect("open store for read benchmarks");
     let list_avg = bench(|| {
         let read = store.begin_read().expect("begin read");
         let page = read.list(None, list_limit).expect("list");
@@ -274,14 +265,6 @@ fn run_suite(label: &str, session_count: usize, turns_per_session: usize, list_l
 
     println!(
         "[{label}] {session_count} sessions, {total_nodes} total nodes ({nodes_per_session} nodes/session), {ITERATIONS} iterations"
-    );
-    println!(
-        "  SessionStore::open (strict) : {:>8.2?}  (reads: all {total_nodes} nodes + {session_count} sessions + all tables)",
-        strict_open_avg
-    );
-    println!(
-        "  SessionStore::open_fast     : {:>8.2?}  (reads: 2 META keys + 9 table handles, 0 row scans)",
-        fast_open_avg
     );
     println!(
         "  SessionRead::list(limit={list_limit:2}) : {:>8.2?}  (node reads: {listed} tip lookups vs baseline {} full-range scans)",

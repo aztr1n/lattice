@@ -176,22 +176,6 @@ impl SessionStore {
         })
     }
 
-    /// 快速打开既有库；仅校验元信息版本与全部业务表结构，不将表行加载到内存。
-    pub fn open_fast(layout: &StateLayout) -> Result<Self> {
-        let layout = resolve_existing_store(layout)?;
-        let path = layout.lattice_root().join("lattice.redb");
-        let db = codec::database_builder().open(&path)?;
-        let read = db.begin_read()?;
-        codec::attach_path(&path, codec::verify_schema(&read))?;
-        drop(read);
-        Ok(Self {
-            db,
-            layout,
-            path,
-            write_disabled: Mutex::new(false),
-        })
-    }
-
     /// 仅供新 Session 接受路径首次创建；隔离调用方只能使用自有目录。
     pub fn create(layout: &StateLayout) -> Result<Self> {
         reject_legacy(layout)?;

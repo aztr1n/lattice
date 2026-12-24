@@ -228,7 +228,7 @@ impl StoreManager {
             if create {
                 SessionStore::create(&self.layout)
             } else {
-                SessionStore::open_fast(&self.layout)
+                SessionStore::open(&self.layout)
             }
         };
         #[cfg(test)]
@@ -545,7 +545,7 @@ impl StoreManager {
             lease.finish(StoreState::Unopened);
             return stopped(backup_path);
         }
-        match SessionStore::open(&self.layout) {
+        match self.open_store(false) {
             Ok(store) => {
                 if lease.finish(StoreState::Ready {
                     generation: 0,
