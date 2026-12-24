@@ -169,6 +169,7 @@ pub enum MessageRole {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     rename_all = "snake_case",
+    deny_unknown_fields,
     bound(serialize = "S: Serialize", deserialize = "S: DeserializeOwned")
 )]
 pub enum MessageSemantic<S: ToolCallState> {
@@ -197,7 +198,10 @@ pub enum MessageSemantic<S: ToolCallState> {
 /// One ordered part of a message: neutral semantics plus optional part-local
 /// opaque replay state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: DeserializeOwned"))]
+#[serde(
+    deny_unknown_fields,
+    bound(serialize = "S: Serialize", deserialize = "S: DeserializeOwned")
+)]
 pub struct MessagePart<S: ToolCallState> {
     /// The provider-neutral semantic payload.
     pub semantic: MessageSemantic<S>,
@@ -220,7 +224,10 @@ impl<S: ToolCallState> MessagePart<S> {
 /// An ordered provider-neutral message. The binding state parameter makes
 /// "completed conversation is fully bound" a type-level fact.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "S: Serialize", deserialize = "S: DeserializeOwned"))]
+#[serde(
+    deny_unknown_fields,
+    bound(serialize = "S: Serialize", deserialize = "S: DeserializeOwned")
+)]
 pub struct NativeMessage<S: ToolCallState> {
     /// Participant role.
     pub role: MessageRole,

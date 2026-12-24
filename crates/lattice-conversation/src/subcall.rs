@@ -58,7 +58,7 @@ pub struct SubcallRecord {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "stage", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "stage", rename_all = "snake_case", from = "SubcallStageWire")]
 pub enum SubcallStage {
     Dispatched,
     Settled {
@@ -67,8 +67,27 @@ pub enum SubcallStage {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case", deny_unknown_fields)]
+enum SubcallStageWire {
+    Dispatched {},
+    Settled {
+        outcome: SubcallOutcome,
+        effects: SubcallEffects,
+    },
+}
+
+impl From<SubcallStageWire> for SubcallStage {
+    fn from(wire: SubcallStageWire) -> Self {
+        match wire {
+            SubcallStageWire::Dispatched {} => Self::Dispatched,
+            SubcallStageWire::Settled { outcome, effects } => Self::Settled { outcome, effects },
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case", from = "SubcallOutcomeWire")]
 pub enum SubcallOutcome {
     Succeeded { content_bytes: Option<u64> },
     Failed { error: Option<ToolError> },
@@ -77,12 +96,56 @@ pub enum SubcallOutcome {
     Indeterminate,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum SubcallOutcomeWire {
+    Succeeded { content_bytes: Option<u64> },
+    Failed { error: Option<ToolError> },
+    Cancelled {},
+    Deadline {},
+    Indeterminate {},
+}
+
+impl From<SubcallOutcomeWire> for SubcallOutcome {
+    fn from(wire: SubcallOutcomeWire) -> Self {
+        match wire {
+            SubcallOutcomeWire::Succeeded { content_bytes } => Self::Succeeded { content_bytes },
+            SubcallOutcomeWire::Failed { error } => Self::Failed { error },
+            SubcallOutcomeWire::Cancelled {} => Self::Cancelled,
+            SubcallOutcomeWire::Deadline {} => Self::Deadline,
+            SubcallOutcomeWire::Indeterminate {} => Self::Indeterminate,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "completeness", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "completeness",
+    rename_all = "snake_case",
+    from = "SubcallEffectsWire"
+)]
 pub enum SubcallEffects {
     Complete { entries: Vec<SubcallEffect> },
     Truncated { entries: Vec<SubcallEffect> },
     Unavailable,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "completeness", rename_all = "snake_case", deny_unknown_fields)]
+enum SubcallEffectsWire {
+    Complete { entries: Vec<SubcallEffect> },
+    Truncated { entries: Vec<SubcallEffect> },
+    Unavailable {},
+}
+
+impl From<SubcallEffectsWire> for SubcallEffects {
+    fn from(wire: SubcallEffectsWire) -> Self {
+        match wire {
+            SubcallEffectsWire::Complete { entries } => Self::Complete { entries },
+            SubcallEffectsWire::Truncated { entries } => Self::Truncated { entries },
+            SubcallEffectsWire::Unavailable {} => Self::Unavailable,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

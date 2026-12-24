@@ -43,7 +43,10 @@ mod user_input;
 
 pub use address::{ModelAttemptKey, ModelMessageAddress, ToolCallAddress};
 pub use attempt::{AttemptInterruption, AttemptRejection};
-pub use canonical::canonical_json;
+pub use canonical::{
+    CanonicalJsonError, MAX_CANONICAL_JSON_DEPTH, canonical_json, to_canonical_json_vec,
+    write_canonical_json,
+};
 pub use digest::arguments_digest;
 pub use effort::{Effort, ParseEffortError};
 pub use finish_reason::{

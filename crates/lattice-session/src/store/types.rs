@@ -70,7 +70,7 @@ pub struct TurnStartMeta {
 // 保持公开枚举变体平铺结构与存储/协议合同一致，避免无谓装箱。
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case", from = "NodeWire")]
 pub enum Node {
     Root,
     Input {
@@ -97,6 +97,87 @@ pub enum Node {
         slots: Vec<InvocationSlot>,
         updated_at: Timestamp,
     },
+}
+
+// serde 对内部标签枚举的单元变体会忽略 deny_unknown_fields；用空结构体变体关闭该缺口。
+#[allow(clippy::large_enum_variant)]
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum NodeWire {
+    Root {},
+    Input {
+        parent: NodeId,
+        accepted_at: Timestamp,
+        #[serde(default)]
+        timezone: Option<InputTimeZone>,
+        input: ContextInput,
+    },
+    ContextOp {
+        parent: NodeId,
+        accepted_at: Timestamp,
+        op: ContextOp,
+    },
+    Step {
+        parent: NodeId,
+        turn_id: TurnId,
+        step_ordinal: u32,
+        #[serde(default)]
+        turn_start: Option<TurnStartMeta>,
+        progress: StepProgress,
+        attempts: Vec<AttemptRecord>,
+        reply: Option<NativeMessage<BoundToolCall>>,
+        slots: Vec<InvocationSlot>,
+        updated_at: Timestamp,
+    },
+}
+
+impl From<NodeWire> for Node {
+    fn from(wire: NodeWire) -> Self {
+        match wire {
+            NodeWire::Root {} => Self::Root,
+            NodeWire::Input {
+                parent,
+                accepted_at,
+                timezone,
+                input,
+            } => Self::Input {
+                parent,
+                accepted_at,
+                timezone,
+                input,
+            },
+            NodeWire::ContextOp {
+                parent,
+                accepted_at,
+                op,
+            } => Self::ContextOp {
+                parent,
+                accepted_at,
+                op,
+            },
+            NodeWire::Step {
+                parent,
+                turn_id,
+                step_ordinal,
+                turn_start,
+                progress,
+                attempts,
+                reply,
+                slots,
+                updated_at,
+            } => Self::Step {
+                parent,
+                turn_id,
+                step_ordinal,
+                turn_start,
+                progress,
+                attempts,
+                reply,
+                slots,
+                updated_at,
+            },
+        }
+    }
 }
 impl Node {
     pub fn parent(&self) -> Option<NodeId> {
@@ -243,12 +324,30 @@ pub struct RetryNotice {
 pub use lattice_conversation::UsageSummary;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "progress", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "progress", rename_all = "snake_case", from = "StepProgressWire")]
 pub enum StepProgress {
     Reserved,
     Requesting,
     Executing,
     Closed { end: StepEnd },
+}
+#[derive(Deserialize)]
+#[serde(tag = "progress", rename_all = "snake_case", deny_unknown_fields)]
+enum StepProgressWire {
+    Reserved {},
+    Requesting {},
+    Executing {},
+    Closed { end: StepEnd },
+}
+impl From<StepProgressWire> for StepProgress {
+    fn from(wire: StepProgressWire) -> Self {
+        match wire {
+            StepProgressWire::Reserved {} => Self::Reserved,
+            StepProgressWire::Requesting {} => Self::Requesting,
+            StepProgressWire::Executing {} => Self::Executing,
+            StepProgressWire::Closed { end } => Self::Closed { end },
+        }
+    }
 }
 impl StepProgress {
     pub fn is_closed(&self) -> bool {
@@ -267,13 +366,34 @@ pub struct AttemptRecord {
 }
 pub use lattice_conversation::{Protocol as AttemptProtocol, ReplayOrigin as AttemptOrigin};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "progress", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "progress",
+    rename_all = "snake_case",
+    from = "AttemptProgressWire"
+)]
 pub enum AttemptProgress {
     Sent,
     Ended {
         end: AttemptEnd,
         diagnostic: AttemptDiagnostic,
     },
+}
+#[derive(Deserialize)]
+#[serde(tag = "progress", rename_all = "snake_case", deny_unknown_fields)]
+enum AttemptProgressWire {
+    Sent {},
+    Ended {
+        end: AttemptEnd,
+        diagnostic: AttemptDiagnostic,
+    },
+}
+impl From<AttemptProgressWire> for AttemptProgress {
+    fn from(wire: AttemptProgressWire) -> Self {
+        match wire {
+            AttemptProgressWire::Sent {} => Self::Sent,
+            AttemptProgressWire::Ended { end, diagnostic } => Self::Ended { end, diagnostic },
+        }
+    }
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "end", rename_all = "snake_case", deny_unknown_fields)]
@@ -295,11 +415,27 @@ pub struct AttemptDiagnostic {
     pub invalid_batch: Option<ToolCallValidation>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "end", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "end", rename_all = "snake_case", from = "StepEndWire")]
 pub enum StepEnd {
     Continue,
     Finish,
     Stop { cause: StopCause },
+}
+#[derive(Deserialize)]
+#[serde(tag = "end", rename_all = "snake_case", deny_unknown_fields)]
+enum StepEndWire {
+    Continue {},
+    Finish {},
+    Stop { cause: StopCause },
+}
+impl From<StepEndWire> for StepEnd {
+    fn from(wire: StepEndWire) -> Self {
+        match wire {
+            StepEndWire::Continue {} => Self::Continue,
+            StepEndWire::Finish {} => Self::Finish,
+            StepEndWire::Stop { cause } => Self::Stop { cause },
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -311,11 +447,27 @@ pub struct InvocationSlot {
     pub subcalls: Vec<lattice_conversation::SubcallRecord>,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "progress", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "progress", rename_all = "snake_case", from = "SlotProgressWire")]
 pub enum SlotProgress {
     Registered,
     Started,
     Terminal { result: StoredToolResult },
+}
+#[derive(Deserialize)]
+#[serde(tag = "progress", rename_all = "snake_case", deny_unknown_fields)]
+enum SlotProgressWire {
+    Registered {},
+    Started {},
+    Terminal { result: StoredToolResult },
+}
+impl From<SlotProgressWire> for SlotProgress {
+    fn from(wire: SlotProgressWire) -> Self {
+        match wire {
+            SlotProgressWire::Registered {} => Self::Registered,
+            SlotProgressWire::Started {} => Self::Started,
+            SlotProgressWire::Terminal { result } => Self::Terminal { result },
+        }
+    }
 }
 /// 真实终态结果只能经 `prepare_terminal` 构造，调用方不能伪造摘要。
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

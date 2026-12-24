@@ -22,6 +22,7 @@ use crate::{InvocationId, ToolCallAddress, arguments_digest};
 /// provider 产生的未绑定工具调用：可选的 provider 原生调用 ID 与规范语义；
 /// 登记前不携带 `InvocationId`，登记时才绑定。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnboundToolCall {
     /// The provider-native Tool Call ID, preserved verbatim when the provider
     /// supplies one; never synthesized.
@@ -82,6 +83,7 @@ pub struct BoundToolCall {
 /// Unchecked deserialization shim for [`BoundToolCall`]. Identical field names
 /// and serde shape; the digest precondition is enforced in `TryFrom`.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BoundToolCallWire {
     invocation_id: InvocationId,
     #[serde(default)]
@@ -164,7 +166,7 @@ pub struct RawToolCall {
 /// 工具调用批次的校验失败原因。一项调用无效即拒绝整批；
 /// 若该批次来自完整的模型响应，则拒绝该次模型请求尝试（ADR 0005 §7）。
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ToolCallValidation {
     /// The batch exceeds the code-defined per-step ToolCall count.
     #[error("tool call batch too large: limit {limit}, got {actual}")]

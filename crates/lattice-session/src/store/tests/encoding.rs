@@ -463,3 +463,178 @@ fn completed_reason_rejects_missing_or_noncanonical_values() {
         "详情同样拒绝缺少 finish_reason 键"
     );
 }
+
+#[test]
+fn streaming_encode_matches_value_canonical_and_enforces_depth_limit() {
+    let (_d, _l, db) = store();
+    let (lock, calls) = running(&db, sid(1), tid(1), 1, 1);
+    finish(
+        &db,
+        &lock,
+        &calls.bindings[0],
+        failed_reply("execution_failed"),
+    );
+    let r = records(&db);
+
+    let assert_exact_canonical = |bytes: Vec<u8>, value: serde_json::Value, label: &str| {
+        let mut expected = VERSION.to_be_bytes().to_vec();
+        expected.extend_from_slice(lattice_conversation::canonical_json(&value).as_bytes());
+        assert_eq!(bytes, expected, "{label} 编码结果应与规范 JSON 一致");
+    };
+
+    assert_exact_canonical(
+        encode(&r.sessions[&sid(1)]).unwrap(),
+        serde_json::to_value(&r.sessions[&sid(1)]).unwrap(),
+        "session_record",
+    );
+    assert_exact_canonical(
+        encode(&r.nodes[&(sid(1), NodeId(2))]).unwrap(),
+        serde_json::to_value(&r.nodes[&(sid(1), NodeId(2))]).unwrap(),
+        "step_node",
+    );
+    assert_exact_canonical(
+        encode(&config().stored()).unwrap(),
+        serde_json::to_value(config().stored()).unwrap(),
+        "stored_turn_config",
+    );
+    let blob_meta = BlobMeta {
+        media_type: lattice_conversation::ImageMediaType::Png,
+        byte_length: 128,
+    };
+    assert_exact_canonical(
+        encode(&blob_meta).unwrap(),
+        serde_json::to_value(blob_meta).unwrap(),
+        "blob_meta",
+    );
+
+    let mut at_limit = json!(0);
+    for _ in 0..127 {
+        at_limit = serde_json::Value::Array(vec![at_limit]);
+    }
+    let encoded_ok = encode(&at_limit).expect("127 层嵌套必须能编码成功");
+    assert_eq!(
+        decode::<serde_json::Value>("test", "depth127", &encoded_ok).unwrap(),
+        at_limit
+    );
+
+    let over_limit = serde_json::Value::Array(vec![at_limit]);
+    assert!(matches!(
+        encode(&over_limit),
+        Err(StoreError::InvalidInput {
+            field: "record",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn decode_is_single_pass_without_reserialization() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DESERIALIZE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static SERIALIZE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SinglePassProbe {
+        value: u64,
+    }
+
+    impl serde::Serialize for SinglePassProbe {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            _serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            SERIALIZE_CALLS.fetch_add(1, Ordering::SeqCst);
+            panic!("decode 不得对已解码记录重新序列化");
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for SinglePassProbe {
+        fn deserialize<D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            DESERIALIZE_CALLS.fetch_add(1, Ordering::SeqCst);
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Wire {
+                value: u64,
+            }
+            let wire = Wire::deserialize(deserializer)?;
+            Ok(Self { value: wire.value })
+        }
+    }
+
+    DESERIALIZE_CALLS.store(0, Ordering::SeqCst);
+    SERIALIZE_CALLS.store(0, Ordering::SeqCst);
+
+    let mut bytes = VERSION.to_be_bytes().to_vec();
+    bytes.extend_from_slice(br#"{"value":42}"#);
+    let probe: SinglePassProbe = decode("probe", "single", &bytes).unwrap();
+    assert_eq!(probe, SinglePassProbe { value: 42 });
+    assert_eq!(DESERIALIZE_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(SERIALIZE_CALLS.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn non_roundtripping_float_tool_arguments_are_rejected_before_commit() {
+    let (_dir, layout, db) = store();
+    let lock = db.try_lock_session(sid(1)).unwrap();
+    accept_prepared(&db, &lock, accept(sid(1), tid(1))).unwrap();
+    db.start_request(&lock, key(tid(1), 0, 0), origin(), now())
+        .unwrap();
+
+    // 1. 浮点数 0.12345678901234574 经 JSON 往返后会发生表示变化，导致重新解码时
+    //    BoundToolCall 的 arguments_digest 校验失败；encode 的单遍解码自检必须在提交前拒绝。
+    let mut bad_reply = reply(key(tid(1), 0, 0), 1);
+    let MessageSemantic::ToolCall { call } = &mut bad_reply.message.parts[1].semantic else {
+        unreachable!()
+    };
+    call.arguments = serde_json::from_str(r#"{"x":0.12345678901234574}"#).unwrap();
+
+    let before = records(&db);
+    let err = db
+        .register_calls(&lock, bad_reply, &[iid(1)], now())
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::InvalidInput {
+                field: "record",
+                ..
+            }
+        ),
+        "预期返回 StoreError::InvalidInput，实际得到：{err:?}"
+    );
+    assert!(before == records(&db));
+
+    // 关闭并重新打开数据库不应触发 Corruption。
+    drop(lock);
+    drop(db);
+    let db = SessionStore::open(&layout).unwrap();
+    assert!(before == records(&db));
+
+    // 2. 可稳定往返的浮点数 0.5 应正常登记调用，且关闭并重新打开数据库成功。
+    let lock = db.try_lock_session(sid(1)).unwrap();
+    let mut good_reply = reply(key(tid(1), 0, 0), 1);
+    let MessageSemantic::ToolCall { call } = &mut good_reply.message.parts[1].semantic else {
+        unreachable!()
+    };
+    let good_args: serde_json::Value = serde_json::from_str(r#"{"x":0.5}"#).unwrap();
+    call.arguments = good_args.clone();
+
+    let registered = db
+        .register_calls(&lock, good_reply, &[iid(1)], now())
+        .unwrap();
+    assert_eq!(registered.bindings.len(), 1);
+    let after = records(&db);
+
+    drop(lock);
+    drop(db);
+    let reopened = SessionStore::open(&layout).unwrap();
+    assert!(after == records(&reopened));
+    let content = node_at(&reopened, 2).step_content().unwrap();
+    let MessageSemantic::ToolCall { call } = &content.assistant.parts[1].semantic else {
+        unreachable!()
+    };
+    assert_eq!(call.arguments, good_args);
+}
