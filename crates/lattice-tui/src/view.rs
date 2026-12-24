@@ -19,18 +19,38 @@ pub(crate) use browse::Focus;
 mod comments;
 pub(crate) use comments::CommentNavigation;
 mod dock;
-mod statusline;
+mod session_info;
 pub(crate) use dock::{Dock, DockIntent, DockState, ModelQuery, Panel, PanelChoice};
+use session_info::SessionInfo;
 
+/// 绘制路径上的 Dock 标题线文字，翻看提示与绘制时一致。
 #[cfg(test)]
-pub(crate) fn statusline_text(app: &App, width: usize) -> String {
+pub(crate) fn dock_title_text(app: &App, width: u16) -> String {
     let hint = matches!(app.focus, Focus::Transcript(_))
-        .then(|| {
-            let transcript = render_transcript(app, app.term_width.max(1));
-            browse_hint(app, &transcript)
-        })
+        .then(|| browse_hint(app, &render_transcript(app, app.term_width.max(1))))
         .flatten();
-    statusline::line(app, hint, width).to_string()
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 20)).expect("测试终端");
+    terminal
+        .draw(|frame| {
+            Dock::new(app).render(frame, frame.area(), hint);
+        })
+        .expect("绘制 Dock");
+    // 20 行的 Dock 先留一行空行，第二行是标题线。
+    row_text(terminal.backend().buffer(), 1)
+}
+
+/// 缓冲区第 `y` 行的文字，宽字符只取一次。
+#[cfg(test)]
+fn row_text(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
+    let mut out = String::new();
+    let mut x = 0u16;
+    while x < buffer.area.width {
+        let symbol = buffer[(x, y)].symbol();
+        out.push_str(symbol);
+        x = x.saturating_add(u16::try_from(symbol.width().max(1)).unwrap_or(1));
+    }
+    out
 }
 
 const CTRL_C_HINT: &str = "再按 Ctrl+C 退出";
@@ -47,7 +67,7 @@ pub(crate) struct Viewport {
     scroll: usize,
     /// While true, `scroll` is pinned to the bottom on every content change.
     follow: bool,
-    /// 最近一次已知的对话记录行数与视口高度；statusline 据此算下方行数，
+    /// 最近一次已知的对话记录行数与视口高度；翻看提示据此算下方行数，
     /// 不再为一个提示重渲染整段对话记录。
     rows: usize,
     height: usize,
@@ -175,10 +195,38 @@ pub(crate) fn role_style(role: Role) -> Style {
     Style::default().fg(role_color(role))
 }
 
-/// statusline 底色上的文字。
-fn status_surface_style() -> Style {
+/// 填色标签：评论卡片的 COMMENT 与输入区标题。
+fn tag_style() -> Style {
     let palette = crate::theme::palette();
-    Style::default().fg(palette.status_fg).bg(palette.status_bg)
+    Style::default()
+        .fg(palette.tag_fg)
+        .bg(palette.tag_bg)
+        .bold()
+}
+
+/// 标题线标签：两端各留一格内边距，铺所属角色的底色。用户输入用标签底色，
+/// 警告与错误用各自的角色色，其余用信息底色。
+fn title_label(text: &str, role: Role) -> Span<'static> {
+    let palette = crate::theme::palette();
+    let style = match role {
+        Role::User => tag_style(),
+        Role::Warn => Style::default()
+            .fg(palette.alert_fg)
+            .bg(palette.warn)
+            .bold(),
+        Role::ToolErr => Style::default()
+            .fg(palette.alert_fg)
+            .bg(palette.tool_err)
+            .bold(),
+        _ => info_style().bold(),
+    };
+    Span::styled(format!(" {text} "), style)
+}
+
+/// Dock 标题线上常驻的本轮用量与会话信息。
+fn info_style() -> Style {
+    let palette = crate::theme::palette();
+    Style::default().fg(palette.info_fg).bg(palette.info_bg)
 }
 
 /// Status symbols.
@@ -219,17 +267,14 @@ fn render(frame: &mut Frame, app: &mut App) -> Option<Position> {
     let transcript = app.prepare_transcript();
     let content_w = area.width;
     let dock = Dock::new(app);
-    let bottom_h = 1.min(area.height);
-    let above = area.height.saturating_sub(bottom_h);
-    let dock_h = dock.height(content_w, transcript.lines.len()).min(above);
-    let transcript_h = above.saturating_sub(dock_h);
-    // 对话记录与 Dock 共享 statusline 之上的高度：内容不足时 Dock 紧跟最后一行，
-    // 其下留空；填满后停在 statusline 之上。viewport 仍按可用高度 `transcript_h` 计算。
+    let dock_h = dock.height(content_w, transcript.lines.len());
+    let transcript_h = area.height.saturating_sub(dock_h);
+    // 对话记录与 Dock 共享整屏高度：内容不足时 Dock 紧跟最后一行，其下留空；
+    // 填满后停在终端底部。viewport 仍按可用高度 `transcript_h` 计算。
     let remaining = transcript.lines.len().saturating_sub(app.viewport.scroll());
     let shown = transcript_h.min(u16::try_from(remaining).unwrap_or(u16::MAX));
 
     let dock_y = area.y.saturating_add(shown);
-    let bottom_y = area.y.saturating_add(above);
     let transcript_cursor = draw_transcript(
         frame,
         app,
@@ -237,19 +282,15 @@ fn render(frame: &mut Frame, app: &mut App) -> Option<Position> {
         content_w,
         &transcript,
     );
-    let dock_cursor = dock.render(frame, Rect::new(area.x, dock_y, area.width, dock_h));
-    if bottom_h > 0 {
-        statusline::render(
-            frame,
-            app,
-            browse_hint(app, &transcript),
-            Rect::new(area.x, bottom_y, area.width, bottom_h),
-        );
-    }
+    let dock_cursor = dock.render(
+        frame,
+        Rect::new(area.x, dock_y, area.width, dock_h),
+        browse_hint(app, &transcript),
+    );
     dock_cursor.or(transcript_cursor)
 }
 
-/// 焦点在对话记录且不在编辑时，光标所在位置能做什么；显示在 statusline 的翻看提示位置。
+/// 焦点在对话记录且不在编辑时，光标所在位置能做什么；写在 Dock 标题线的翻看提示里。
 fn browse_hint(app: &App, transcript: &Transcript) -> Option<&'static str> {
     let Focus::Transcript(cursor) = app.focus else {
         return None;
@@ -336,8 +377,8 @@ pub(crate) fn transcript_lines(app: &App, content_w: u16) -> Vec<Line<'static>> 
 
 fn input_title(channel: Option<&lattice_local::Channel>) -> String {
     match channel {
-        Some(ch) if ch.as_str() != "tui" => format!("USER · {ch}"),
-        _ => "USER".to_owned(),
+        Some(ch) if ch.as_str() != "tui" => format!("PROMPT · {ch}"),
+        _ => "PROMPT".to_owned(),
     }
 }
 
@@ -748,11 +789,10 @@ fn transcript_title(
     let title_row = lines.len();
     let right = node.map(|id| Span::raw(format!("@{}", id.0)));
     lines.push(title_line(
-        title,
-        role,
+        title_label(title, role),
         right.as_slice(),
+        SessionInfo::default(),
         usize::from(content_w),
-        None,
     ));
     title_row
 }
@@ -1477,6 +1517,15 @@ impl InputVisual {
     }
 }
 
+/// 输入区第一行行首的提示符；其余视觉行行首留同样宽度的空白，正文左对齐。
+pub(crate) const INPUT_PROMPT: &str = "❯ ";
+pub(crate) const INPUT_INDENT: u16 = 2;
+
+/// 输入区正文的折行宽度。
+pub(crate) fn input_text_width(content_w: u16) -> u16 {
+    content_w.saturating_sub(INPUT_INDENT)
+}
+
 pub(crate) fn input_visual(input: &InputBuffer, content_w: u16) -> (Vec<String>, usize, usize) {
     let visual = InputVisual::new(input, content_w);
     (visual.lines, visual.cursor.0, visual.cursor.1)
@@ -1565,127 +1614,99 @@ fn display_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-/// 运行状态在当前 Dock 的标题旁固定显示，只有剩余横线上的短段往复移动。
-struct TitleActivity {
-    label: &'static str,
-    text: Span<'static>,
-    tick: Option<usize>,
-}
-
-impl TitleActivity {
-    /// 窄屏只保留「── 状态 」。
-    fn min_width(&self) -> usize {
-        display_width(self.label) + 4
-    }
-
-    fn new(app: &App) -> Option<Self> {
-        let activity = app.activity();
-        let label = match activity {
-            Activity::Ready => return None,
-            Activity::Waiting => "等待中",
-            Activity::Thinking => "思考中",
-            Activity::Generating => "生成中",
-            Activity::Calling => "调用中",
-            Activity::Retrying => "重试中",
-            Activity::Cancelling => "取消中",
-            Activity::Offline => "已离线",
-        };
-        let role = match activity {
-            Activity::Cancelling => Role::ToolErr,
-            Activity::Offline => Role::DimMeta,
-            _ => Role::User,
-        };
-        let tick = (activity != Activity::Offline).then_some(app.spinner_frame);
-        let text = match (tick, app.elapsed_secs) {
-            (None, _) => label.into(),
-            (Some(_), None) => format!("{} {label}", spinner(app)),
-            (Some(_), Some(secs)) => format!("{} {label} {secs}s", spinner(app)),
-        };
-        Some(Self {
-            label,
-            text: Span::styled(text, role_style(role).bold()),
-            tick,
-        })
-    }
-}
-
-/// 在横线两端折返，每帧最多走两格。折返点由可用宽度决定，与指示符的循环周期无关。
-fn title_rule(spans: &mut Vec<Span<'static>>, width: usize, activity: Option<TitleActivity>) {
-    const MARK: &str = "╼━━╾";
-    let Some(mut activity) = activity.filter(|a| width > a.min_width()) else {
-        spans.push(Span::raw("─".repeat(width)));
-        return;
+/// Dock 标题线上一行的运行状态，空闲时为空。放不下时先省略指示符与秒数，再截断状态文字。
+fn status_line(app: &App, width: usize) -> Option<Line<'static>> {
+    let activity = app.activity();
+    let label = match activity {
+        Activity::Ready => return None,
+        Activity::Waiting => "等待中",
+        Activity::Thinking => "思考中",
+        Activity::Generating => "生成中",
+        Activity::Calling => "调用中",
+        Activity::Retrying => "重试中",
+        Activity::Cancelling => "取消中",
+        Activity::Offline => "已离线",
     };
-    // 用不含秒数的宽度确定周期。9s 变成 10s 时只缩短行程，保持当前方向和进度。
-    let steps = width
-        .saturating_sub(activity.min_width() + MARK.width())
-        .div_ceil(2);
-    // 标题与状态间留两格横线，状态后至少留一格横线。窄屏优先保留状态文字。
-    if width < activity.text.width() + 5 {
-        activity.text.content = activity.label.into();
-        activity.tick = None;
-    }
-    let track = width.saturating_sub(activity.text.width() + 4);
-    let style = activity.text.style;
-    spans.extend([Span::raw("── "), activity.text, Span::raw(" ")]);
-    let travel = track.saturating_sub(MARK.width());
-    let Some(tick) = activity.tick.filter(|_| travel >= 2) else {
-        spans.push(Span::raw("─".repeat(track)));
-        return;
+    let role = match activity {
+        Activity::Cancelling => Role::ToolErr,
+        Activity::Offline => Role::DimMeta,
+        _ => Role::User,
     };
-    let phase = tick % (steps * 2);
-    let left = steps.saturating_sub(phase.abs_diff(steps)) * travel / steps;
-    spans.extend([
-        Span::raw("─".repeat(left)),
-        Span::styled(MARK, style),
-        Span::raw("─".repeat(travel.saturating_sub(left))),
-    ]);
+    let text = match (activity, app.elapsed_secs) {
+        (Activity::Offline, _) => label.to_owned(),
+        (_, None) => format!("{} {label}", spinner(app)),
+        (_, Some(secs)) => format!("{} {label} {secs}s", spinner(app)),
+    };
+    let text = if display_width(&text) <= width {
+        text
+    } else {
+        truncate_display(label, width)
+    };
+    Some(Line::from(Span::styled(text, role_style(role).bold())))
 }
 
-/// 标题线从行首画到 `width`。先给文字分配宽度，动效只占用剩余的横线。
+/// 标题线从行首画到 `width`。先给文字分配宽度，剩余的画横线。
+/// 标签与会话信息是填色片段，紧贴横线；提示两侧各留一格。
+/// 放不下时先按显示宽度省略会话信息，再从最左一项起省略提示，最后截断标签。
 fn title_line(
-    title: &str,
-    role: Role,
+    mut label: Span<'static>,
     right: &[Span<'static>],
+    mut info: SessionInfo,
     width: usize,
-    activity: Option<TitleActivity>,
 ) -> Line<'static> {
     let dim = role_style(Role::DimMeta);
     if width < 5 {
         return Line::from(Span::styled("─".repeat(width), dim));
     }
     let mut right = right;
-    let mut right_w = joined_width(right.iter().map(|s| s.content.as_ref()));
-    let status_w = activity.as_ref().map_or(0, TitleActivity::min_width);
-    let minimum = 9usize
-        .saturating_add(display_width(title))
-        .saturating_add(status_w);
-    while let Some((first, rest)) = right.split_first() {
-        if minimum.saturating_add(right_w) <= width {
-            break;
+    // 提示以 ` · ` 连接，前留一格，后接 ` ──`。
+    let hints_width = |right: &[Span<'static>]| {
+        let width = joined_width(right.iter().map(|span| span.content.as_ref()));
+        if width == 0 {
+            0
+        } else {
+            width.saturating_add(4)
         }
-        right_w = right_w.saturating_sub(first.width() + 3);
-        right = rest;
-    }
-    let title = truncate_display(title, width.saturating_sub(5));
-    let remaining = width.saturating_sub(4usize.saturating_add(display_width(&title)));
-    let rule_w = if right.is_empty() {
-        remaining
-    } else {
-        remaining.saturating_sub(right_w + 4)
     };
-    let mut spans = vec![
-        Span::raw("── "),
-        Span::styled(title, role_style(role).bold()),
-        Span::raw(" "),
-    ];
-    title_rule(&mut spans, rule_w, activity);
-    if !right.is_empty() {
-        for (i, field) in right.iter().enumerate() {
-            spans.push(Span::raw(if i == 0 { " " } else { " · " }));
-            spans.push(field.clone());
+    // 「──」与至少一格横线。
+    let fixed = 3usize;
+    while fixed
+        .saturating_add(label.width())
+        .saturating_add(info.usage_width())
+        .saturating_add(hints_width(right))
+        .saturating_add(info.right_width())
+        > width
+    {
+        if info.drop_widest() {
+            continue;
         }
+        match right.split_first() {
+            Some((_, rest)) => right = rest,
+            None => break,
+        }
+    }
+    label.content = truncate_display(&label.content, width.saturating_sub(fixed)).into();
+    let rule_w = width.saturating_sub(
+        (fixed - 1)
+            .saturating_add(label.width())
+            .saturating_add(info.usage_width())
+            .saturating_add(hints_width(right))
+            .saturating_add(info.right_width()),
+    );
+    let mut spans = vec![Span::raw("──"), label];
+    spans.extend(info.usage());
+    spans.push(Span::raw("─".repeat(rule_w)));
+    for (index, hint) in right.iter().enumerate() {
+        spans.push(Span::raw(if index == 0 { " " } else { " · " }));
+        spans.push(hint.clone());
+    }
+    if !right.is_empty() {
         spans.push(Span::raw(" ──"));
+    }
+    let info = info.right();
+    if !info.is_empty() {
+        spans.extend(info);
+        spans.push(Span::raw("──"));
     }
     Line::from(spans).style(dim)
 }
@@ -1809,14 +1830,15 @@ mod tests {
         // 输入区标题线铺满全部 176 列（横幅 6 行、空行 1 行，标题线在第 7 行）。
         assert_eq!(buffer[(0, 7)].symbol(), "─", "输入区标题线应从第 0 列开始");
         assert_eq!(buffer[(175, 7)].symbol(), "─", "输入区标题线应铺满终端宽度");
-        // 底部 statusline 占满整行并铺 navy-11 底色。
-        let surface_bg = crate::theme::DARK.status_bg;
-        assert_eq!(buffer[(0, 49)].bg, surface_bg, "statusline 左端应铺底色");
+        // 输入区标题是填色标签，session 写在标题线右端；Dock 之下留空。
         assert_eq!(
-            buffer[(175, 49)].bg,
-            surface_bg,
-            "statusline 应铺满终端宽度"
+            buffer[(3, 7)].bg,
+            crate::theme::DARK.tag_bg,
+            "PROMPT 标签应铺底色"
         );
+        let title: String = (0..176).map(|x| buffer[(x, 7)].symbol()).collect();
+        assert!(title.trim_end().ends_with("11111111 ──"), "{title}");
+        assert_eq!(buffer[(0, 49)].bg, Color::Reset, "最后一行不应铺底色");
         Ok(())
     }
 
@@ -1900,8 +1922,10 @@ mod tests {
         let w = display_width(&marker);
         let content_w = u16::try_from(w + 1).expect("标记宽度加一可放入 u16");
 
+        // 终端再加上提示符的宽度，正文折行宽度仍是 W+1。
+        let term_w = content_w + INPUT_INDENT;
         let mut app = test_app();
-        app.term_width = content_w;
+        app.term_width = term_w;
         app.term_height = 10;
         app.input.insert_char('中');
         app.input.insert_image(pending);
@@ -1918,13 +1942,24 @@ mod tests {
             "标记后的光标应停在第二行标记右端"
         );
 
-        let mut terminal = Terminal::new(TestBackend::new(content_w, 10))?;
+        let mut terminal = Terminal::new(TestBackend::new(term_w, 10))?;
         draw(&mut terminal, &mut app)?;
+        let rows = (0..10)
+            .map(|y| row_text(terminal.backend().buffer(), y))
+            .collect::<Vec<_>>();
+        let first = rows
+            .iter()
+            .position(|row| row.starts_with("❯ 中"))
+            .expect("第一行以提示符开头");
+        assert!(
+            rows[first + 1].starts_with("  [IMAGE 1"),
+            "折到下一行的正文与第一行正文左对齐：{rows:?}"
+        );
         let after_pos = terminal.get_cursor_position()?;
         assert_eq!(
             after_pos.x,
-            u16::try_from(w).expect("光标列可放入 u16"),
-            "终端光标在标记后应位于第 W 列"
+            u16::try_from(w).expect("光标列可放入 u16") + INPUT_INDENT,
+            "终端光标在标记后应位于提示符之后第 W 列"
         );
 
         app.input.move_left();
@@ -1935,7 +1970,10 @@ mod tests {
         );
         draw(&mut terminal, &mut app)?;
         let before_pos = terminal.get_cursor_position()?;
-        assert_eq!(before_pos.x, 0, "终端光标在标记前应位于第二行第 0 列");
+        assert_eq!(
+            before_pos.x, INPUT_INDENT,
+            "终端光标在标记前应位于第二行正文起点，与第一行正文左对齐"
+        );
         assert_eq!(before_pos.y, after_pos.y, "标记前后的光标应位于同一视觉行");
         Ok(())
     }
@@ -1984,26 +2022,46 @@ mod tests {
     }
 
     #[test]
-    fn dock_status_fits_narrow_titles_and_offline_stops_the_clock() {
+    fn title_labels_are_filled_by_role_and_touch_the_rule() {
         let mut app = test_app();
+        app.banner = None;
+        app.blocks.push(Block::User("hi".into()));
+        let lines = transcript_lines(&app, 40);
+        let title = &lines[0];
+        assert!(title.to_string().starts_with("── PROMPT ──"), "{title}");
+        assert_eq!(title.spans[0].content, "──");
+        assert_eq!(title.spans[1].content, " PROMPT ");
+        let palette = crate::theme::palette();
+        for (role, bg) in [
+            (Role::User, palette.tag_bg),
+            (Role::Assistant, palette.info_bg),
+            (Role::DimMeta, palette.info_bg),
+            (Role::Warn, palette.warn),
+            (Role::ToolErr, palette.tool_err),
+        ] {
+            assert_eq!(title_label("X", role).style.bg, Some(bg), "{role:?}");
+        }
+        assert_eq!(title.spans[1].style.bg, Some(palette.tag_bg));
+    }
+
+    #[test]
+    fn status_line_fits_narrow_widths_and_offline_stops_the_clock() {
+        let mut app = test_app();
+        assert!(status_line(&app, 80).is_none(), "空闲时不显示运行状态");
         app.phase = crate::app::TurnPhase::Cancelling;
         app.elapsed_secs = Some(12);
-        let title =
-            |app: &App, width| title_line("USER", Role::User, &[], width, TitleActivity::new(app));
-        let cancelling = title(&app, 60);
-        assert!(cancelling.spans.iter().any(|span| {
-            span.content == "⠋ 取消中 12s"
-                && span.style.fg == Some(crate::theme::palette().tool_err)
-        }));
-        for width in 0..=80 {
-            assert_eq!(title(&app, width).width(), width);
+        let cancelling = status_line(&app, 60).unwrap();
+        assert_eq!(cancelling.to_string(), "⠋ 取消中 12s");
+        assert_eq!(
+            cancelling.spans[0].style.fg,
+            Some(crate::theme::palette().tool_err)
+        );
+        assert_eq!(status_line(&app, 10).unwrap().to_string(), "取消中");
+        for width in 0..=20 {
+            assert!(status_line(&app, width).unwrap().width() <= width);
         }
-        assert_eq!(title(&app, 20).to_string(), "── USER ── 取消中 ──");
-        assert!(!title(&app, 24).to_string().contains('╼'));
         app.connected = false;
-        let offline = title(&app, 60).to_string();
-        assert!(offline.starts_with("── USER ── 已离线 "), "{offline}");
-        assert!(!offline.contains("12s") && !offline.contains('╼'));
+        assert_eq!(status_line(&app, 60).unwrap().to_string(), "已离线");
     }
 
     #[test]
@@ -2015,13 +2073,13 @@ mod tests {
         for _ in 0..3 {
             app.apply_action(KeyAction::Down);
         }
-        for height in [10, 8, 6] {
+        for height in [9, 7, 5] {
             let mut terminal = Terminal::new(TestBackend::new(48, height))?;
             draw(&mut terminal, &mut app)?;
             let input_y = terminal.get_cursor_position()?.y;
             let buffer = terminal.backend().buffer();
             let row = input_y + 1;
-            let selected: String = (0..10).map(|x| buffer[(x, row)].symbol()).collect();
+            let selected: String = (2..12).map(|x| buffer[(x, row)].symbol()).collect();
             assert_eq!(selected, "/reconnect", "只够一条候选时应显示当前选择");
             assert_ne!(buffer[(0, row)].bg, Color::Reset);
         }
@@ -2031,33 +2089,21 @@ mod tests {
     }
 
     #[test]
-    fn completion_candidates_align_with_input_column_zero_and_omit_count_label()
-    -> anyhow::Result<()> {
+    fn completion_candidates_align_with_input_text_and_omit_count_label() -> anyhow::Result<()> {
         let mut app = test_app();
         app.banner = None;
         app.input.set_text("/");
         app.completion.sync(&app.input);
 
-        let row_text = |buf: &ratatui::buffer::Buffer, y: u16| -> String {
-            let mut out = String::new();
-            let mut x = 0u16;
-            while x < buf.area.width {
-                let sym = buf[(x, y)].symbol();
-                out.push_str(sym);
-                x = x.saturating_add(u16::try_from(sym.width().max(1)).unwrap_or(1));
-            }
-            out
-        };
-
         let mut terminal = Terminal::new(TestBackend::new(80, 12))?;
         draw(&mut terminal, &mut app)?;
         let buf = terminal.backend().buffer();
 
-        // transcript 为空（shown = 0），Dock 从 y = 0 起绘：y = 0 空行，y = 1 标题线，y = 2 输入行 `/`，y = 3 首条候选 `/model`。
+        // transcript 为空（shown = 0），Dock 从 y = 0 起绘：y = 0 状态行，y = 1 标题线，y = 2 输入行 `❯ /`，y = 3 首条候选 `/model`。
         let title_row = row_text(buf, 1);
         assert!(
             title_row.starts_with("── SLASH "),
-            "输入 slash 命令时标题线左侧应由 USER 切换为 SLASH：{title_row}"
+            "输入 slash 命令时标题线左侧应由 PROMPT 切换为 SLASH：{title_row}"
         );
         assert!(
             title_row.contains("Tab 补全 · Esc 收起"),
@@ -2068,13 +2114,14 @@ mod tests {
             "标题线不应显示候选计数：{title_row}"
         );
 
-        assert_eq!(buf[(0, 2)].symbol(), "/", "输入行 `/` 在第 0 列");
+        assert_eq!(buf[(0, 2)].symbol(), "❯", "输入行以提示符开头");
+        assert_eq!(buf[(2, 2)].symbol(), "/", "输入正文在提示符之后");
         assert_eq!(
-            buf[(0, 3)].symbol(),
+            buf[(2, 3)].symbol(),
             "/",
-            "首条候选 `/model` 的 `/` 必须与输入行第 0 列垂直对齐"
+            "首条候选 `/model` 的 `/` 必须与输入正文垂直对齐"
         );
-        let first_cand: String = (0..6).map(|x| buf[(x, 3)].symbol()).collect();
+        let first_cand: String = (2..8).map(|x| buf[(x, 3)].symbol()).collect();
         assert_eq!(first_cand, "/model");
         let highlight = buf[(0, 3)].bg;
         assert_ne!(highlight, Color::Reset, "选中候选应铺底色");
@@ -2087,7 +2134,7 @@ mod tests {
             .find("修改当前会话的模型")
             .expect("含命令说明");
 
-        let second_cand: String = (0..7).map(|x| buf[(x, 4)].symbol()).collect();
+        let second_cand: String = (2..9).map(|x| buf[(x, 4)].symbol()).collect();
         assert_eq!(second_cand, "/effort");
         assert_eq!(
             buf[(0, 4)].fg,
@@ -2106,20 +2153,20 @@ mod tests {
         app.completion.sync(&app.input);
         draw(&mut terminal, &mut app)?;
         let filtered_buf = terminal.backend().buffer();
-        assert_eq!(filtered_buf[(0, 3)].symbol(), "/");
+        assert_eq!(filtered_buf[(2, 3)].symbol(), "/");
         assert_eq!(
             row_text(filtered_buf, 3).find("修改当前会话的模型"),
             Some(desc_col_all),
             "筛选后命令说明列应保持对齐不左右跳动"
         );
 
-        // 输入不匹配任何本地 slash 命令的内容（如普通路径 `/etc/hosts`）时，标题切回 `── USER`。
+        // 输入不匹配任何本地 slash 命令的内容（如普通路径 `/etc/hosts`）时，标题切回 `PROMPT`。
         app.input.set_text("/etc/hosts");
         app.completion.sync(&app.input);
         draw(&mut terminal, &mut app)?;
         assert!(
-            row_text(terminal.backend().buffer(), 1).starts_with("── USER "),
-            "文件路径等非 slash 命令输入应恢复 USER 标题"
+            row_text(terminal.backend().buffer(), 1).starts_with("── PROMPT "),
+            "文件路径等非 slash 命令输入应恢复 PROMPT 标题"
         );
         Ok(())
     }

@@ -81,7 +81,7 @@ fn completed_warn_parks_in_dock_and_returns_once_to_transcript_on_escape() {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
     crate::view::draw(&mut terminal, &mut app).unwrap();
     let screen = buffer_text(terminal.backend().buffer());
-    assert!(screen.lines().any(|line| line.contains("── WARN ──")));
+    assert!(screen.lines().any(|line| line.starts_with("── WARN ")));
     assert!(
         screen
             .lines()
@@ -354,7 +354,7 @@ fn own_submission_shows_derived_wait_hint_until_entries_arrive_with_node_titles(
     let (t, session) = app.submission_identity().unwrap();
     assert_eq!(req.turn_id, t);
     assert_eq!(session, sid());
-    // A1：不插乐观 USER 块，仅从状态派生“正在提交请求…”并维持 owners 与 lines 一一对应。
+    // A1：不插乐观 PROMPT 块，仅从状态派生“正在提交请求…”并维持 owners 与 lines 一一对应。
     let waiting = crate::view::render_transcript(&app, 80);
     assert_eq!(waiting.lines.len(), waiting.owners.len());
     assert!(
@@ -367,8 +367,8 @@ fn own_submission_shows_derived_wait_hint_until_entries_arrive_with_node_titles(
     let shown_wait = transcript(&app);
     assert!(shown_wait.contains("正在提交请求…"), "{shown_wait}");
     assert!(
-        !shown_wait.contains("── USER "),
-        "未落盘前不得渲染乐观 USER 块"
+        !shown_wait.contains("── PROMPT "),
+        "未落盘前不得渲染乐观 PROMPT 块"
     );
     app.push_status(status(NoticeLevel::Info, "after submit"));
     app.apply_submission(receipt(t, accepted(t)));
@@ -400,11 +400,11 @@ fn own_submission_shows_derived_wait_hint_until_entries_arrive_with_node_titles(
     assert_eq!(shown.matches("hello there").count(), 1, "{shown}");
     let user_line = shown
         .lines()
-        .find(|line| line.contains("── USER "))
-        .expect("应渲染持久化 USER 标题线");
+        .find(|line| line.contains("── PROMPT "))
+        .expect("应渲染持久化 PROMPT 标题线");
     assert!(
         user_line.ends_with("@1 ──"),
-        "USER 标题线应标注 @1：{user_line}"
+        "PROMPT 标题线应标注 @1：{user_line}"
     );
     let assistant_line = shown
         .lines()
@@ -1742,7 +1742,7 @@ fn context_op_renders_channel_and_edits_and_titles_use_node_ids() {
         "存在前置 ContextOp 时，before 必须取已装入的最早条目节点"
     );
 
-    // 独立 Input（尚未被任何 Step 0 认领）应渲染 USER 标题线并标注自身 @1。
+    // 独立 Input（尚未被任何 Step 0 认领）应渲染 PROMPT 标题线并标注自身 @1。
     let mut standalone = test_app(true);
     open_view(
         &mut standalone,
@@ -1752,8 +1752,8 @@ fn context_op_renders_channel_and_edits_and_titles_use_node_ids() {
     let shown = transcript(&standalone);
     let user_header = shown
         .lines()
-        .find(|line| line.contains("── USER "))
-        .expect("独立 Input 应显示 USER 标题线");
+        .find(|line| line.contains("── PROMPT "))
+        .expect("独立 Input 应显示 PROMPT 标题线");
     assert!(
         user_header.ends_with("@1 ──"),
         "独立 Input 标题线应以 @1 标注节点号：{user_header}"
@@ -1780,9 +1780,12 @@ fn context_op_renders_channel_and_edits_and_titles_use_node_ids() {
     assert!(!shown.contains("正在提交请求…") && !shown.contains("等待对话同步"));
     let header = shown
         .lines()
-        .find(|line| line.contains("── USER "))
+        .find(|line| line.contains("── PROMPT "))
         .unwrap();
-    assert!(header.ends_with("@1 ──"), "USER 标题线应标注 @1：{header}");
+    assert!(
+        header.ends_with("@1 ──"),
+        "PROMPT 标题线应标注 @1：{header}"
+    );
     let assistant = shown
         .lines()
         .find(|line| line.contains("── unused "))
@@ -1938,7 +1941,7 @@ async fn disconnected_turn_keeps_the_dock_still_after_dismissing_the_warning() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn running_dock_moves_only_the_rule_and_stops_when_the_turn_ends() {
+async fn running_status_sits_above_the_dock_title_and_clears_when_the_turn_ends() {
     let mut app = test_app(true);
     let t = turn(1);
     open_view(
@@ -1948,59 +1951,50 @@ async fn running_dock_moves_only_the_rule_and_stops_when_the_turn_ends() {
     );
     app.input.set_text("下一条");
     assert!(app.apply_action(KeyAction::Submit).is_none());
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
+    // 返回 Dock 标题线、它上一行与光标位置。
     let mut draw = |app: &mut App| {
         crate::view::draw(&mut terminal, app).unwrap();
         let screen = buffer_text(terminal.backend().buffer());
-        let bottom = screen.lines().last().unwrap();
-        for label in ["等待中", "生成中", "已就绪"] {
-            assert!(!bottom.contains(label), "底栏不重复显示运行状态：{bottom}");
-        }
-        let title = screen
-            .lines()
-            .rfind(|row| row.starts_with("── USER "))
+        let lines = screen.lines().collect::<Vec<_>>();
+        let title = lines
+            .iter()
+            .rposition(|row| row.starts_with("── PROMPT "))
             .unwrap();
-        (title.to_owned(), terminal.get_cursor_position().unwrap())
+        (
+            lines[title].to_owned(),
+            lines[title - 1].trim_end().to_owned(),
+            terminal.get_cursor_position().unwrap(),
+        )
     };
-    let (first, cursor) = draw(&mut app);
-    assert!(first.starts_with("── USER ── ⠋ 等待中 0s "), "{first}");
+    let (title, status, cursor) = draw(&mut app);
+    assert_eq!(status, "⠋ 等待中 0s");
+    assert!(title.starts_with("── PROMPT  $? ───"), "{title}");
+    assert!(
+        title.ends_with(" 本轮结束后才能提交 · Ctrl+C 取消 ── unused · model-a · 11111111 ──"),
+        "{title}"
+    );
     let start = Instant::now();
-    let mut positions = Vec::new();
-    for tick in 0..=20 {
+    for tick in 1..=10 {
         let now = start + Duration::from_millis(120 * tick);
         app.tick_elapsed(now);
         app.tick_spinner(now);
-        let (title, moved) = draw(&mut app);
+        let (moved_title, status, moved) = draw(&mut app);
         assert_eq!(cursor, moved);
-        assert!(
-            title.ends_with(" 本轮结束后才能提交 · Ctrl+C 取消 ──"),
-            "{title}"
-        );
-        assert_eq!(unicode_width::UnicodeWidthStr::width(title.as_str()), 80);
-        positions.push(title.chars().position(|c| c == '╼').expect("短线应可见"));
+        assert_eq!(moved_title, title, "运行状态不写在标题线上");
+        let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][tick as usize % 10];
+        let secs = 120 * tick / 1000;
+        assert_eq!(status, format!("{spinner} 等待中 {secs}s"));
     }
-    assert!(
-        positions.windows(2).all(|p| p[0].abs_diff(p[1]) <= 2),
-        "折返时不跳帧：{positions:?}"
-    );
-    assert!(positions.windows(2).any(|p| p[1] > p[0]));
-    assert!(positions.windows(2).any(|p| p[1] < p[0]));
     app.apply_view(text(2, 0, 0, &[("答", false)]));
-    let generating = draw(&mut app).0;
-    assert!(generating.contains("生成中 2s"), "{generating}");
-    // 10 秒落在第 83 与 84 个动画帧之间，计时增宽不能改变短线的往返周期。
-    let mut marker = |millis| {
-        let now = start + Duration::from_millis(millis);
-        app.tick_elapsed(now);
-        app.tick_spinner(now);
-        draw(&mut app).0.chars().position(|ch| ch == '╼').unwrap()
-    };
-    assert!(marker(9_960).abs_diff(marker(10_000)) <= 1);
+    assert_eq!(draw(&mut app).1, "⠋ 生成中 1s");
     app.apply_view(entry_update(
         step(2, t, 0).sent().text("答").finished().entry(),
     ));
     app.refresh_submit_block();
-    assert_eq!(draw(&mut app).0, format!("── USER {}", "─".repeat(72)));
+    let (idle, status, _) = draw(&mut app);
+    assert!(status.is_empty(), "{status}");
+    assert!(idle.starts_with("── PROMPT  $? ───"), "{idle}");
 }
 
 /// 工具行在工具名后写截断的单行参数 JSON；成功行没有 `▸`，运行中带动态指示与“运行中”。

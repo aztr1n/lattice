@@ -393,13 +393,7 @@ fn tag_row(card_w: usize, right: &[String]) -> Vec<Span<'static>> {
     }
     let mut spans = vec![
         Span::raw(" ".repeat(CARD_PAD)),
-        Span::styled(
-            tag,
-            Style::default()
-                .fg(crate::theme::palette().comment_tag_fg)
-                .bg(crate::theme::palette().comment_tag_bg)
-                .add_modifier(ratatui::style::Modifier::BOLD),
-        ),
+        Span::styled(tag, tag_style()),
     ];
     if !right.is_empty() {
         let right = right.join(" · ");

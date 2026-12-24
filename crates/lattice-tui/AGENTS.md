@@ -20,7 +20,7 @@
 | `src/probe.rs` | 启动时的终端能力问答 |
 | `src/theme.rs` | 深浅两套配色与选定 |
 | `src/markdown.rs`、`src/wrapping.rs` | Markdown 渲染、代码高亮与折行 |
-| `src/view.rs`、`src/view/` | 布局、viewport、浏览光标、评论卡片、Dock 与 statusline |
+| `src/view.rs`、`src/view/` | 布局、viewport、浏览光标、评论卡片、Dock 与标题线上的会话信息 |
 
 ## 先读
 
@@ -28,7 +28,7 @@
 | --- | --- |
 | 任何改动 | [Crate 职责与依赖边界](../../docs/architecture/crates.md)、[TUI 交互与视觉](../../docs/architecture/tui/README.md)、[工程规范](../../docs/development/engineering.md) |
 | 启动、提交、连接与结局 | [启动、提交与运行](../../docs/architecture/tui/README.md#启动提交与运行)、[连接、结局与重载](../../docs/architecture/tui/README.md#连接结局与重载)、[状态消息与等级](../../docs/architecture/tui/README.md#状态消息与等级) |
-| 布局尺寸与 statusline | [布局](../../docs/architecture/tui/layout.md) |
+| 布局尺寸、运行状态与会话信息 | [布局](../../docs/architecture/tui/layout.md) |
 | 对话记录、Markdown 与工具行 | [对话记录与工具显示](../../docs/architecture/tui/transcript.md) |
 | 输入区、状态栏模块与 `/model`、`/effort` 面板 | [Dock 与输入区](../../docs/architecture/tui/dock.md) |
 | 浏览光标、评论与按键 | [浏览光标、评论与键盘](../../docs/architecture/tui/interaction.md) |

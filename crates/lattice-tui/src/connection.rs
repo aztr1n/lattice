@@ -84,7 +84,7 @@ fn not_submitted_notice(turn_id: TurnId) -> String {
     format!("提交在发出前取消：turn {turn_id}；这次提交没有发出")
 }
 
-/// 对话记录中的 TurnId 与 statusline 的 session 一样只写前 8 个字符；需要按 TurnId 找回的提示写完整值。
+/// 对话记录中的 TurnId 与 Dock 标题线上的 session 一样只写前 8 个字符；需要按 TurnId 找回的提示写完整值。
 fn short_turn(turn_id: TurnId) -> String {
     turn_id.to_string().chars().take(8).collect()
 }

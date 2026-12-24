@@ -219,7 +219,7 @@ pub(crate) struct App {
     running_since: Option<Instant>,
     /// Dock 标题线显示的已运行秒数，由应用循环每帧按 `running_since` 更新。
     pub(crate) elapsed_secs: Option<u64>,
-    /// 运行期间累计的动画帧，指示符和往复短线各自按周期取用。空闲或离线时归零。
+    /// 运行期间累计的动画帧，指示符按周期取用。空闲或离线时归零。
     pub(crate) spinner_frame: usize,
     /// 全局思考过程展开开关（`Ctrl+O` 切换）；默认折叠。
     pub(crate) reasoning_expanded: bool,
@@ -705,8 +705,7 @@ impl App {
                 }
                 DockIntent::ClosePanel => self.dock.close_panel(),
                 DockIntent::EditPanel(action) => {
-                    let above = self.term_height.saturating_sub(1);
-                    let dock_h = Dock::new(self).height(width, lines.len()).min(above);
+                    let dock_h = Dock::new(self).height(width, lines.len());
                     let spacer = u16::from(dock_h >= 3);
                     let title_h = u16::from(dock_h >= 2);
                     let visible_rows = usize::from(dock_h.saturating_sub(spacer + title_h));
@@ -757,7 +756,11 @@ impl App {
                         }
                     }
                     KeyAction::BrowseUp => {
-                        let (_, col) = crate::view::input_cursor(&self.input, width);
+                        let (_, col) = crate::view::input_cursor(
+                            &self.input,
+                            crate::view::input_text_width(width),
+                        );
+                        let col = col + usize::from(crate::view::INPUT_INDENT);
                         let visible_h = self.transcript_height(lines.len());
                         let target_row = self
                             .viewport
@@ -776,24 +779,38 @@ impl App {
                     }
                     KeyAction::Up => {
                         if !self.completion.move_up(&self.input) {
-                            let (row, _) = crate::view::input_cursor(&self.input, width);
+                            let (row, _) = crate::view::input_cursor(
+                                &self.input,
+                                crate::view::input_text_width(width),
+                            );
                             if row == 0 {
                                 self.history.step_prev(&mut self.input);
                                 self.completion.suppress_for(&self.input);
                             } else {
-                                crate::view::move_input_vertical(&mut self.input, width, false);
+                                crate::view::move_input_vertical(
+                                    &mut self.input,
+                                    crate::view::input_text_width(width),
+                                    false,
+                                );
                                 self.sync_completion();
                             }
                         }
                     }
                     KeyAction::Down => {
                         if !self.completion.move_down(&self.input) {
-                            let (visual, row, _) = crate::view::input_visual(&self.input, width);
+                            let (visual, row, _) = crate::view::input_visual(
+                                &self.input,
+                                crate::view::input_text_width(width),
+                            );
                             if row.saturating_add(1) >= visual.len() {
                                 self.history.step_next(&mut self.input);
                                 self.completion.suppress_for(&self.input);
                             } else {
-                                crate::view::move_input_vertical(&mut self.input, width, true);
+                                crate::view::move_input_vertical(
+                                    &mut self.input,
+                                    crate::view::input_text_width(width),
+                                    true,
+                                );
                                 self.sync_completion();
                             }
                         }
@@ -827,7 +844,10 @@ impl App {
                         ));
                     }
                     action => {
-                        if self.input.edit(&action, width) {
+                        if self
+                            .input
+                            .edit(&action, crate::view::input_text_width(width))
+                        {
                             self.history.reset();
                         }
                         self.sync_completion();
@@ -1977,11 +1997,10 @@ impl App {
         }
     }
 
-    /// 与绘制路径使用同一内容宽度及 Dock 高度，statusline 始终占一行；
+    /// 与绘制路径使用同一内容宽度及 Dock 高度；
     /// `rows` 是同一宽度下的对话记录行数，Dock 高度随它变化。
     pub(crate) fn transcript_height(&self, rows: usize) -> usize {
         self.term_height
-            .saturating_sub(1)
             .saturating_sub(Dock::new(self).height(self.term_width, rows)) as usize
     }
 
@@ -3076,7 +3095,7 @@ mod tests {
                 assert_eq!(frame.matches("\x1b[?25h").count(), 1);
                 assert!(frame.ends_with("\x1b[?25h"));
                 if i > 0 {
-                    assert!(frame.ends_with("\x1b[11;5H\x1b[?25h"), "光标应回到草稿末尾");
+                    assert!(frame.ends_with("\x1b[12;7H\x1b[?25h"), "光标应回到草稿末尾");
                 }
             }
         }
@@ -3397,12 +3416,12 @@ mod tests {
                 terminal.get_cursor_position().unwrap(),
             )
         };
-        let (shown, cursor) = screen(&mut app, 30, 8);
+        let (shown, cursor) = screen(&mut app, 30, 7);
         assert_eq!(shown.lines().nth(6).unwrap().trim(), "p/m6 · 当前");
         assert!(!shown.contains("p/m0"), "{shown}");
         assert_eq!((cursor.x, cursor.y), (0, 6), "光标位于当前候选行");
         app.apply_action(KeyAction::Down);
-        let (down, cursor) = screen(&mut app, 30, 8);
+        let (down, cursor) = screen(&mut app, 30, 7);
         assert_eq!(down.lines().nth(6).unwrap().trim(), "p/m7");
         assert!(!down.contains("p/m3"), "Down 越过原可见区时内部滚动");
         assert_eq!((cursor.x, cursor.y), (0, 6));
@@ -3412,7 +3431,7 @@ mod tests {
         for _ in 0..5 {
             app.apply_action(KeyAction::Up);
         }
-        let (up, cursor) = screen(&mut app, 30, 8);
+        let (up, cursor) = screen(&mut app, 30, 7);
         assert_eq!(up.lines().nth(5).unwrap().trim(), "p/m2");
         assert!(up.contains("p/m0") && !up.contains("p/m7"));
         assert_eq!((cursor.x, cursor.y), (0, 5));
@@ -3422,7 +3441,7 @@ mod tests {
         for _ in 0..20 {
             app.apply_action(KeyAction::Up);
         }
-        let (first, cursor) = screen(&mut app, 30, 8);
+        let (first, cursor) = screen(&mut app, 30, 7);
         assert_eq!(first.lines().nth(3).unwrap().trim(), "p/m0");
         assert_eq!((cursor.x, cursor.y), (0, 3));
         app.apply_action(KeyAction::Submit);
@@ -3431,21 +3450,21 @@ mod tests {
         for _ in 0..20 {
             app.apply_action(KeyAction::Down);
         }
-        let (last, cursor) = screen(&mut app, 30, 8);
+        let (last, cursor) = screen(&mut app, 30, 7);
         assert_eq!(last.lines().nth(6).unwrap().trim(), "p/m9");
         assert_eq!((cursor.x, cursor.y), (0, 6));
         app.apply_action(KeyAction::Submit);
         confirm_chosen_model(&mut app, "p/m9", "底部夹紧");
         open_models(&mut app);
-        let (small, cursor) = screen(&mut app, 7, 5);
+        let (small, cursor) = screen(&mut app, 7, 4);
         assert_eq!(small.lines().nth(2).unwrap().trim(), "过滤：");
         assert!(small.lines().nth(3).unwrap().starts_with("p/m9"));
         assert_eq!((cursor.x, cursor.y), (0, 3));
-        let (filter_only, _) = screen(&mut app, 7, 3);
+        let (filter_only, _) = screen(&mut app, 7, 2);
         assert_eq!(filter_only.lines().nth(1).unwrap().trim(), "过滤：");
         assert!(!filter_only.contains("p/m9"), "只有过滤行空间时不画候选");
         app.apply_action(KeyAction::Paste("P/M9".into()));
-        let (filtered, _) = screen(&mut app, 30, 8);
+        let (filtered, _) = screen(&mut app, 30, 7);
         assert!(filtered.contains("p/m9") && !filtered.contains("p/m6"));
         app.apply_action(KeyAction::Insert('x'));
         assert!(app.apply_action(KeyAction::Submit).is_none());
@@ -3456,7 +3475,7 @@ mod tests {
         app.apply_action(KeyAction::ScrollPageUp);
         app.apply_action(KeyAction::ScrollToBottom);
         app.apply_action(KeyAction::Clear);
-        let (restored, _) = screen(&mut app, 30, 8);
+        let (restored, _) = screen(&mut app, 30, 7);
         assert!(restored.contains("P/M9") && restored.contains("p/m9"));
         assert_eq!(app.input.text(), "hidden draft");
         app.apply_action(KeyAction::Submit);
@@ -3653,10 +3672,12 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        let shown = ["USER", "SLASH", "HELP", "MODEL", "EFFORT", "WARN", "ERROR"]
-            .into_iter()
-            .filter(|title| screen.contains(&format!("── {title} ─")))
-            .collect::<Vec<_>>();
+        let shown = [
+            "PROMPT", "SLASH", "HELP", "MODEL", "EFFORT", "WARN", "ERROR",
+        ]
+        .into_iter()
+        .filter(|title| screen.contains(&format!("── {title} ─")))
+        .collect::<Vec<_>>();
         assert_eq!(shown.len(), 1, "Dock 只显示栈顶：{shown:?}");
         shown[0]
     }
@@ -3674,17 +3695,17 @@ mod tests {
         }
         use Step::*;
         let cases: [(&str, Vec<(Step, &str)>); 4] = [
-            ("输入区", vec![(Notice(NoticeLevel::Info), "USER")]),
+            ("输入区", vec![(Notice(NoticeLevel::Info), "PROMPT")]),
             (
                 "输入区、面板",
-                vec![(Help, "HELP"), (Space, "HELP"), (Esc, "USER")],
+                vec![(Help, "HELP"), (Space, "HELP"), (Esc, "PROMPT")],
             ),
             (
                 "输入区、消息",
                 vec![
                     (Notice(NoticeLevel::Warn), "WARN"),
                     (Notice(NoticeLevel::Error), "ERROR"),
-                    (Esc, "USER"),
+                    (Esc, "PROMPT"),
                 ],
             ),
             (
@@ -3694,7 +3715,7 @@ mod tests {
                     (Notice(NoticeLevel::Warn), "WARN"),
                     (Esc, "HELP"),
                     (Space, "HELP"),
-                    (Esc, "USER"),
+                    (Esc, "PROMPT"),
                 ],
             ),
         ];
@@ -3704,7 +3725,7 @@ mod tests {
         for (name, steps) in cases {
             let mut app = test_app(false);
             app.input.set_text("draft");
-            assert_eq!(dock_title(&mut app), "USER", "{name}");
+            assert_eq!(dock_title(&mut app), "PROMPT", "{name}");
             for (index, (step, top)) in steps.into_iter().enumerate() {
                 let label = format!("{name} 第 {index} 步 {step:?}");
                 let draft = app.input.text();
@@ -3730,7 +3751,7 @@ mod tests {
                 };
                 assert_eq!(app.input.text(), input, "{label}");
                 assert_eq!(dock_title(&mut app), top, "{label}");
-                assert_eq!(app.dock.shows_input(), top == "USER", "{label}");
+                assert_eq!(app.dock.shows_input(), top == "PROMPT", "{label}");
                 assert_eq!(app.focus, Focus::Dock, "{label}");
             }
             // 面板不是状态消息：关闭后对话记录里没有帮助文字。

@@ -329,7 +329,7 @@ stateDiagram-v2
 - `/usage` 取后台的会话用量查询，与 `lattice session usage` 同源，回复四行：SessionId 与当前路径的轮数；当前路径上用过的 `<provider>/<model>`，按首次出现的顺序去重，只列名称；当前路径合计 `path_total`；全会话合计 `session_total`，含 `rewind` 后不在当前路径上的分支。合计取会话库从原始尝试算出的值，IM 不把各轮相加。
 - 两个合计行列出输入、缓存写入、缓存读取、输出、缓存命中率与费用：
   - 计数的显示与 [`lattice session usage`](../architecture/session/operations.md#当前路径的用量查询) 相同（没有任何尝试报告时为 `-`，已知零为 `0`，溢出附 `(overflow)`）；
-  - 缓存命中率的显示条件与 [TUI 的 statusline](../architecture/tui/layout.md#statusline) 相同；
+  - 缓存命中率的显示条件与 [TUI 的 statusline](../architecture/tui/layout.md#本轮与上下文用量) 相同；
   - 金额按[费用估算](../architecture/llm/usage.md#费用估算)显示，费用未知时与 statusline 一样显示 `$?`，因为聊天回复里没有解释 `-` 的帮助；
   - 合计不完整时，在行末注明“（不完整）”。
 

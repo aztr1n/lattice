@@ -114,7 +114,7 @@ fn pty_tui_smoke_runs_turn_and_quits_cleanly() {
         // 场景自身不直接匹配终端控制字节（见 RFC #41 第三项决定）。
         tui.wait_for_ready(Duration::from_secs(30))
             .expect("TUI 未在时限内进入备用屏幕");
-        // 会话与智能体只在状态行显示，启动横幅不重复；启动起就显示会话短标识。
+        // 会话与智能体只在 Dock 标题线显示，启动横幅不重复；启动起就显示会话短标识。
         tui.wait_for(Duration::from_secs(30), |s| s.contains("显示命令"))
             .expect("未等到启动横幅出现");
         let listed = session
@@ -126,13 +126,14 @@ fn pty_tui_smoke_runs_turn_and_quits_cleanly() {
         let start = tui
             .redraw_text(Duration::from_secs(10))
             .expect("读取启动完整帧失败");
-        let status_prefix = format!("{} · tui-smoke · tui-smoke · local", &sid[..8]);
+        let session_end = format!(" {} ──", &sid[..8]);
         assert!(
             start.matches(&sid[..8]).count() == 1
                 && start.matches("tui-smoke").count() == 2
-                && start.contains(&status_prefix)
+                && start.contains(" tui-smoke · tui-smoke · ")
+                && start.contains(&session_end)
                 && !start.contains("未接受"),
-            "会话与智能体信息必须仅出现在状态行中：{start}"
+            "会话与智能体信息必须仅出现在 Dock 标题线上：{start}"
         );
 
         // 发送提示词：该轮次依次执行一个工具步骤与一个三行文本步骤。
@@ -161,7 +162,7 @@ fn pty_tui_smoke_runs_turn_and_quits_cleanly() {
                 && tool_block < answer,
             "工具块与最终回答必须按顺序位于启动横幅下方：{frame}"
         );
-        // 两个 `Step` 同属一个 Turn：助手标题线只出现一次。状态行也显示智能体与模型名，不计入。
+        // 两个 `Step` 同属一个 Turn：助手标题线只出现一次。Dock 标题线也显示智能体与模型名，不计入。
         assert_eq!(
             frame.matches("── tui-smoke ─").count(),
             1,
@@ -277,7 +278,7 @@ use support::record_session as record_pty_session;
 
 #[cfg(feature = "fake-tools")]
 #[test]
-fn pty_statusline_usage_survives_reopening_and_follows_rewind() {
+fn pty_title_usage_survives_reopening_and_follows_rewind() {
     use lattice_system_harness::{NativeUsage, SessionSendDriver, SseScript};
     use serde_json::{Value, json};
 
@@ -336,7 +337,7 @@ fn pty_statusline_usage_survives_reopening_and_follows_rewind() {
 
     let driver = driver();
     let (world, mut spec) = support::direct_world(
-        "pty-statusline-usage",
+        "pty-title-usage",
         "m",
         "[llm.retry]\nmax_retries = 1\ninitial_delay_ms = 1\nmax_delay_ms = 1\n",
     );
@@ -492,7 +493,7 @@ fn pty_statusline_usage_survives_reopening_and_follows_rewind() {
             assert!(empty["turns"].as_array().unwrap().is_empty());
             evidence
                 .record_json(
-                    "statusline-values",
+                    "title-values",
                     &json!({"initial":initial,"reopened":reloaded,"rewound":rewound,"root":root}),
                 )
                 .unwrap();
@@ -1082,7 +1083,7 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         wait_pty_frame(&mut tui, step(), |text| text.contains("先用 /model"));
         tui.send_keys(b"\x1b").unwrap();
         wait_pty_frame(&mut tui, step(), |text| {
-            !text.contains("EFFORT") && text.contains("USER")
+            !text.contains("EFFORT") && text.contains("PROMPT")
         });
         tui.send_line("/model").unwrap();
         wait_pty_frame(&mut tui, step(), |text| text.contains("MODEL"));
@@ -1130,8 +1131,9 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         gate.wait_until_stalled(2, step()).unwrap();
         // 自动重试只改变运行状态，面板和已输入的筛选词保持可用。
         let retrying = wait_pty_frame(&mut tui, step(), |text| {
-            text.split_once("── MODEL ── ")
-                .is_some_and(|(_, rest)| rest.split_whitespace().nth(1) == Some("重试中"))
+            // 运行状态在标题线上一行，写作 `⠋ 重试中 3s`。
+            text.split_once("── MODEL ")
+                .is_some_and(|(above, _)| above.split_whitespace().rev().nth(1) == Some("重试中"))
                 && text.matches("local/preview").count() == 2
         });
         assert!(!retrying.contains("WARN") && !retrying.contains("panel retry"));
@@ -1204,7 +1206,7 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
                 && completed_reply(text, "panel inherited complete")
         });
         assert_eq!(server.captured_requests().len(), 4);
-        // 轮次结束后切换到不支持当前档位 `off` 的模型：出现档位调整 `Info`，状态行显示新模型与档位。
+        // 轮次结束后切换到不支持当前档位 `off` 的模型：出现档位调整 `Info`，Dock 标题线显示新模型与档位。
         tui.send_line("/model").unwrap();
         wait_pty_frame(&mut tui, step(), |text| text.contains("MODEL"));
         tui.send_keys(b"local/preview").unwrap();
@@ -1215,7 +1217,7 @@ fn pty_model_effort_selection_survives_retry_tools_and_reopening() {
         wait_pty_frame(&mut tui, step(), |text| {
             !text.contains("MODEL")
                 && text.contains("换模型后推理档位由 off 改为 low")
-                && text.contains("preview · local · low")
+                && text.contains(" preview · low ")
         });
         let preview_head =
             support::ipc(&world, step(), json!({"operation":"head","session_id":sid}));
@@ -1424,7 +1426,7 @@ fn pty_tui_renders_external_feed_context_op_and_submits_self_contained_dual_chan
         let feed_node = feed_reply["node"].as_u64().expect("feed 应返回节点号");
 
         wait_pty_frame(&mut tui, step(), |frame| {
-            frame.contains("USER · cli") && frame.contains("cli feed note")
+            frame.contains("PROMPT · cli") && frame.contains("cli feed note")
         });
 
         let feed_node_arg = feed_node.to_string();
@@ -1488,12 +1490,12 @@ fn pty_tui_renders_external_feed_context_op_and_submits_self_contained_dual_chan
             completed_reply(frame, "dual channel reply")
         });
         assert!(
-            after_dual.contains("USER · tui/comment")
+            after_dual.contains("PROMPT · tui/comment")
                 && after_dual.contains("please explain target")
                 && after_dual.contains("follow up question")
                 && !after_dual.contains("[COMMENT")
                 && !after_dual.contains("原文不匹配"),
-            "双通道提交后应原地渲染 USER · tui/comment 卡片且不出现旧 [COMMENT n] 或 原文不匹配：{after_dual}"
+            "双通道提交后应原地渲染 PROMPT · tui/comment 卡片且不出现旧 [COMMENT n] 或 原文不匹配：{after_dual}"
         );
 
         let captures = server.captured_requests();

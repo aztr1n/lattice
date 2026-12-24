@@ -432,22 +432,49 @@ struct MessageModule<'a> {
     status: &'a Status,
 }
 
+/// 栈顶模块的标题线。会话信息、翻看提示与退出提示不属于某个模块，由外壳补在模块内容之后。
 struct DockTitle {
     area: Rect,
-    activity: Option<TitleActivity>,
+    info: SessionInfo,
+    hints: Vec<Span<'static>>,
 }
 
 impl DockTitle {
-    fn render(self, frame: &mut Frame, label: &str, role: Role, right: &[Span<'static>]) {
-        let line = title_line(
-            label,
-            role,
-            right,
-            usize::from(self.area.width),
-            self.activity,
-        );
+    fn new(app: &App, area: Rect, browse: Option<&str>) -> Self {
+        let mut hints = Vec::new();
+        if let Some(field) = browse_field(app, browse) {
+            hints.push(Span::raw(field));
+        }
+        if ctrl_c_visible(app) {
+            hints.push(Span::raw(CTRL_C_HINT).bold());
+        }
+        Self {
+            area,
+            info: SessionInfo::new(app),
+            hints,
+        }
+    }
+
+    fn render(self, frame: &mut Frame, label: Span<'static>, mut right: Vec<Span<'static>>) {
+        right.extend(self.hints);
+        let line = title_line(label, &right, self.info, usize::from(self.area.width));
         frame.render_widget(Paragraph::new(line), self.area);
     }
+}
+
+/// 翻看提示、复制回执与浏览光标处的操作提示合为一个字段。
+fn browse_field(app: &App, browse: Option<&str>) -> Option<String> {
+    let mut parts = Vec::new();
+    let below = app.viewport.hidden_below();
+    if !app.viewport.following() && below > 0 {
+        parts.push(format!("↓ {below} 行"));
+    }
+    if let Some(copied) = copy_notice_text(app) {
+        parts.push(copied.to_owned());
+    } else if let Some(browse) = browse {
+        parts.push(browse.to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 pub(crate) enum DockIntent {
@@ -491,7 +518,7 @@ impl<'a> Dock<'a> {
         }
     }
 
-    /// Dock 与对话记录共享 statusline 之上的高度：上限取对话记录留下的空间与一半中的较大者，
+    /// Dock 与对话记录共享整屏高度：上限取对话记录留下的空间与一半中的较大者，
     /// 对话记录短时 Dock 可占满其下全部空间，长时对话记录至少留一半。
     pub(crate) fn height(&self, content_w: u16, transcript_rows: usize) -> u16 {
         let rows = match &self.top {
@@ -499,16 +526,22 @@ impl<'a> Dock<'a> {
             Module::Panel(module) => module.rows(content_w),
             Module::Message(module) => module.rows(content_w),
         };
-        let above = self.app.term_height.saturating_sub(1);
-        let left = above.saturating_sub(u16::try_from(transcript_rows).unwrap_or(u16::MAX));
-        rows.saturating_add(2).min(left.max(above / 2))
+        let total = self.app.term_height;
+        let left = total.saturating_sub(u16::try_from(transcript_rows).unwrap_or(u16::MAX));
+        rows.saturating_add(2).min(left.max(total / 2))
     }
 
-    pub(crate) fn render(&self, frame: &mut Frame, area: Rect) -> Option<Position> {
+    /// `browse` 是焦点在对话记录时光标处的操作提示。
+    pub(crate) fn render(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        browse: Option<&str>,
+    ) -> Option<Position> {
         if area.is_empty() {
             return None;
         }
-        // 补全尽量同时留出输入行和当前项。空间不足时先去空行，再去标题。
+        // 补全尽量同时留出输入行和当前项。空间不足时先去标题线上一行，再去标题线。
         let min_rows = match &self.top {
             Module::Input(module) if module.suggestions.is_some() => 2,
             _ => 1,
@@ -516,10 +549,20 @@ impl<'a> Dock<'a> {
         let spare = area.height.saturating_sub(min_rows);
         let spacer = u16::from(spare >= 2);
         let title_h = u16::from(spare >= 1);
-        let title = DockTitle {
-            area: Rect::new(area.x, area.y.saturating_add(spacer), area.width, title_h),
-            activity: TitleActivity::new(self.app),
-        };
+        // 标题线上一行运行时写运行状态，空闲时留空。
+        if spacer > 0
+            && let Some(status) = status_line(self.app, usize::from(area.width))
+        {
+            frame.render_widget(
+                Paragraph::new(status),
+                Rect::new(area.x, area.y, area.width, spacer),
+            );
+        }
+        let title = DockTitle::new(
+            self.app,
+            Rect::new(area.x, area.y.saturating_add(spacer), area.width, title_h),
+            browse,
+        );
         let content = Rect::new(
             area.x,
             area.y.saturating_add(spacer + title_h),
@@ -557,13 +600,17 @@ impl InputModule<'_> {
     }
 
     fn rows(&self, content_w: u16) -> u16 {
-        let input_rows = input_visual(self.input, content_w).0.len().max(1);
+        let input_rows = input_visual(self.input, input_text_width(content_w))
+            .0
+            .len()
+            .max(1);
         let suggestion_rows = self.suggestions.as_ref().map_or(0, |s| s.height());
         u16::try_from(input_rows.saturating_add(suggestion_rows)).unwrap_or(u16::MAX)
     }
 
     fn render(&self, frame: &mut Frame, title: DockTitle, area: Rect) -> Option<Position> {
-        let (visual, cursor_row, cursor_col) = input_visual(self.input, area.width);
+        let (visual, cursor_row, cursor_col) =
+            input_visual(self.input, input_text_width(area.width));
         let total_h = usize::from(area.height);
         let sugg_wanted = self.suggestions.as_ref().map_or(0, |s| s.height());
         let sugg_h = sugg_wanted.min(total_h.saturating_sub(1));
@@ -596,20 +643,33 @@ impl InputModule<'_> {
         } else if self.comments > 0 {
             right.push(Span::raw(format!("{} 条评论待发送", self.comments)));
         }
-        let title_label = if self.slash_mode { "SLASH" } else { "USER" };
-        title.render(frame, title_label, Role::User, &right);
-        // 输入区不显示提示符，正文与对话记录正文同列；输入为空时显示一行占位提示。
+        let label = if self.slash_mode { "SLASH" } else { "PROMPT" };
+        title.render(frame, title_label(label, Role::User), right);
+        // 第一行行首是提示符，其余视觉行留同宽空白；输入为空时提示符后显示一行占位提示。
+        let indent = |row: usize| {
+            if row == 0 {
+                Span::styled(INPUT_PROMPT, role_style(Role::User))
+            } else {
+                Span::raw(" ".repeat(usize::from(INPUT_INDENT)))
+            }
+        };
         let shown = if self.input.is_empty() {
-            vec![Line::from(Span::styled(
-                INPUT_PLACEHOLDER,
-                role_style(Role::DimMeta),
-            ))]
+            vec![Line::from(vec![
+                indent(0),
+                Span::styled(INPUT_PLACEHOLDER, role_style(Role::DimMeta)),
+            ])]
         } else {
             visual
                 .iter()
+                .enumerate()
                 .skip(scroll)
                 .take(height)
-                .map(|text| Line::from(Span::styled(text.clone(), role_style(Role::Assistant))))
+                .map(|(row, text)| {
+                    Line::from(vec![
+                        indent(row),
+                        Span::styled(text.clone(), role_style(Role::Assistant)),
+                    ])
+                })
                 .collect::<Vec<_>>()
         };
         frame.render_widget(Paragraph::new(shown), area);
@@ -632,7 +692,14 @@ impl InputModule<'_> {
                     role_style(Role::DimMeta)
                 };
                 let pad = col_w.saturating_sub(display_width(row.command));
-                let text = format!("{}{}  {}", row.command, " ".repeat(pad), row.description);
+                // 候选与输入正文同列。
+                let text = format!(
+                    "{}{}{}  {}",
+                    " ".repeat(usize::from(INPUT_INDENT)),
+                    row.command,
+                    " ".repeat(pad),
+                    row.description
+                );
                 // 用整行区域铺底色，说明末尾及右侧空白也跟随选中项。
                 let y = area.y.saturating_add((height + index) as u16);
                 frame.render_widget(
@@ -642,7 +709,7 @@ impl InputModule<'_> {
             }
         }
         let y = cursor_row.saturating_sub(scroll) as u16;
-        let x = cursor_col as u16;
+        let x = (cursor_col as u16).saturating_add(INPUT_INDENT);
         (self.focused && y < area.height && x < area.width)
             .then(|| Position::new(area.x.saturating_add(x), area.y.saturating_add(y)))
     }
@@ -708,7 +775,7 @@ impl PanelModule<'_> {
                 right.push(Span::raw(format!("↓ {below} 行")));
             }
             right.push("Esc 关闭".into());
-            title.render(frame, "HELP", Role::Assistant, &right);
+            title.render(frame, title_label("HELP", Role::Assistant), right);
             frame.render_widget(
                 Paragraph::new(
                     wrapped
@@ -723,9 +790,8 @@ impl PanelModule<'_> {
         }
         title.render(
             frame,
-            self.panel.title(),
-            Role::Assistant,
-            &["Enter 选定 · Esc 取消".into()],
+            title_label(self.panel.title(), Role::Assistant),
+            vec!["Enter 选定 · Esc 取消".into()],
         );
         let picker = self.panel.picker().expect("选择面板");
         let matches = picker.matches();
@@ -809,7 +875,11 @@ impl MessageModule<'_> {
             // `DockState::offer` 不接 Info；这一支只为穷尽匹配，沿用对话记录中的暗色。
             NoticeLevel::Info => ("INFO", Role::DimMeta, Role::DimMeta),
         };
-        title.render(frame, label, title_role, &[Span::raw("Esc 关闭").bold()]);
+        title.render(
+            frame,
+            title_label(label, title_role),
+            vec![Span::raw("Esc 关闭").bold()],
+        );
         let shown = body(&status_text(self.status), area.width, role_style(text_role));
         frame.render_widget(Paragraph::new(shown), area);
     }
