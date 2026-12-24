@@ -49,6 +49,23 @@ impl Transcript {
             desired_col,
         })
     }
+
+    pub(crate) fn prev_jump_row(&self, current_row: usize) -> usize {
+        self.jump_rows
+            .iter()
+            .rev()
+            .copied()
+            .find(|&row| row < current_row)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn next_jump_row(&self, current_row: usize) -> usize {
+        self.jump_rows
+            .iter()
+            .copied()
+            .find(|&row| row > current_row)
+            .unwrap_or_else(|| self.lines.len().saturating_sub(1))
+    }
 }
 
 impl BrowseCursor {
@@ -60,8 +77,8 @@ impl BrowseCursor {
 
     pub(crate) fn move_in(&mut self, action: &KeyAction, lines: &[Line<'_>], width: u16) {
         match action {
-            KeyAction::Up => self.row = self.row.saturating_sub(1),
-            KeyAction::Down => {
+            KeyAction::Up | KeyAction::BrowseUp => self.row = self.row.saturating_sub(1),
+            KeyAction::Down | KeyAction::BrowseDown => {
                 self.row = self
                     .row
                     .saturating_add(1)

@@ -119,21 +119,24 @@ fn save_comment(app: &mut App, text: &str) {
     app.apply_action(KeyAction::Submit);
 }
 
-/// 绘制一整帧，返回屏幕文字；最后一行是 statusline。
+/// 绘制一整帧，返回屏幕文字。
 fn draw_screen(app: &mut App) -> String {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
         app.term_width,
         app.term_height,
     ))
     .unwrap();
-    terminal
-        .draw(|frame| crate::view::draw(frame, app))
-        .unwrap();
+    crate::view::draw(&mut terminal, app).unwrap();
     buffer_text(terminal.backend().buffer())
 }
 
-fn statusline_of(screen: &str) -> &str {
-    screen.lines().last().unwrap_or_default()
+/// Dock 在对话记录之下，屏幕上最后一条标题线就是 Dock 标题线。
+fn dock_title_of(screen: &str) -> &str {
+    screen
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("── "))
+        .unwrap_or_default()
 }
 
 #[test]
@@ -142,22 +145,22 @@ fn browse_hint_tells_what_the_cursor_position_allows() {
     let app = &mut h.app;
     comment_browse(app, "comment target");
     let screen = draw_screen(app);
-    assert!(statusline_of(&screen).contains("Enter 评论"), "{screen}");
+    assert!(dock_title_of(&screen).contains("Enter 评论"), "{screen}");
     // 视图已在底部时不写 `↓ 0 行`。
     assert_eq!(app.viewport.hidden_below(), 0);
-    assert!(!statusline_of(&screen).contains("↓"), "{screen}");
+    assert!(!dock_title_of(&screen).contains("↓"), "{screen}");
 
     save_comment(app, "saved note");
     comment_browse(app, "saved note");
     let screen = draw_screen(app);
     assert!(
-        statusline_of(&screen).contains("Enter 编辑 · Delete 删除"),
+        dock_title_of(&screen).contains("Enter 编辑 · Delete 删除"),
         "{screen}"
     );
 
-    comment_browse(app, "── USER");
+    comment_browse(app, "── PROMPT");
     let screen = draw_screen(app);
-    assert!(statusline_of(&screen).contains("此处不可评论"), "{screen}");
+    assert!(dock_title_of(&screen).contains("此处不可评论"), "{screen}");
 
     // 编辑评论时由编辑器自己的标签说明按键；回到输入区后不显示。
     comment_browse(app, "saved note");
@@ -168,7 +171,7 @@ fn browse_hint_tells_what_the_cursor_position_allows() {
     assert!(
         hints
             .iter()
-            .all(|hint| !statusline_of(&screen).contains(hint)),
+            .all(|hint| !dock_title_of(&screen).contains(hint)),
         "{screen}"
     );
     app.apply_action(KeyAction::Clear);
@@ -177,7 +180,7 @@ fn browse_hint_tells_what_the_cursor_position_allows() {
     assert!(
         hints
             .iter()
-            .all(|hint| !statusline_of(&screen).contains(hint)),
+            .all(|hint| !dock_title_of(&screen).contains(hint)),
         "{screen}"
     );
 }
@@ -213,13 +216,9 @@ fn quit_with_unsent_comments_needs_a_second_request() {
     app.input.set_text("/quit");
     app.apply_action(KeyAction::Submit);
     assert!(!app.should_quit, "有未发送的评论时第一次 /quit 不退出");
-    // 提示写在输入区标题线右端，不与 statusline 字段争宽度。
+    // 提示写在输入区标题线右端，排在会话信息之前。
     let screen = draw_screen(app);
-    let title = screen
-        .lines()
-        .rev()
-        .find(|line| line.starts_with("── USER"))
-        .unwrap_or_default();
+    let title = dock_title_of(&screen);
     assert!(
         title.contains("还有 1 条评论未发送，再次执行退出"),
         "{screen}"
@@ -515,7 +514,7 @@ fn self_contained_tui_comment_renders_inline_without_foreign_key_mismatch_and_pl
     );
     let text = transcript(&h.app);
     assert!(
-        text.contains("── USER · tui/comment ") && text.contains("@5 ──"),
+        text.contains("── PROMPT · tui/comment ") && text.contains("@5 ──"),
         "tui/comment 块标题线应带通道名与节点号：{text}"
     );
     assert!(
@@ -557,9 +556,9 @@ fn self_contained_tui_comment_renders_inline_without_foreign_key_mismatch_and_pl
     let plain_text = transcript(&plain.app);
     assert!(
         plain_text.contains("<lattice-comment>")
-            && plain_text.contains("── USER · cli ")
+            && plain_text.contains("── PROMPT · cli ")
             && plain_text.contains("来自 CLI 的投喂")
-            && plain_text.contains("── USER · tui/comment ")
+            && plain_text.contains("── PROMPT · tui/comment ")
             && plain_text.contains("自由文本，不符合结构化评论格式"),
         "非 tui/comment 或非结构化 tui/comment 应原样展示为普通消息：{plain_text}"
     );
@@ -1250,9 +1249,7 @@ fn running_enter_warns_and_preserves_input_and_drafts_while_commands_still_work(
 
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
-        terminal
-            .draw(|frame| crate::view::draw(frame, app))
-            .unwrap();
+        crate::view::draw(&mut terminal, app).unwrap();
         let before_screen = buffer_text(terminal.backend().buffer());
         assert!(
             !before_screen.contains("Enter 排队") && !before_screen.contains("排队已满"),
@@ -1268,9 +1265,7 @@ fn running_enter_warns_and_preserves_input_and_drafts_while_commands_still_work(
             "运行中按 Enter 不能提交"
         );
         assert_eq!(app.dock.message(), None, "挡下提交不弹出 Dock 消息");
-        terminal
-            .draw(|frame| crate::view::draw(frame, app))
-            .unwrap();
+        crate::view::draw(&mut terminal, app).unwrap();
         let blocked_screen = buffer_text(terminal.backend().buffer());
         assert!(
             blocked_screen.contains("本轮结束后才能提交 · Ctrl+C 取消")
@@ -1591,13 +1586,16 @@ struct Frame {
     cancel: Option<CancelStatus>,
     usage: Option<UsageSummary>,
     context_tokens: Option<u64>,
-    statusline: String,
+    /// Dock 标题线，含会话信息与翻看提示。
+    title: String,
     panel: String,
 }
 fn frame(app: &App) -> Frame {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
     terminal
-        .draw(|frame| Dock::new(app).render(frame, frame.area()))
+        .draw(|frame| {
+            Dock::new(app).render(frame, frame.area(), None);
+        })
         .unwrap();
     let panel = buffer_text(terminal.backend().buffer());
     Frame {
@@ -1613,7 +1611,7 @@ fn frame(app: &App) -> Frame {
         cancel: app.cancel_status,
         usage: app.turn_usage.clone(),
         context_tokens: app.context_tokens,
-        statusline: crate::view::statusline_text(app, 200),
+        title: crate::view::dock_title_text(app, 200),
         panel,
     }
 }
@@ -1677,21 +1675,99 @@ impl Harness {
             _root: root,
         }
     }
-    async fn run(&mut self, client: &LocalClient) -> LoopExit {
-        let observer = self.observer.clone();
-        run_loop(
-            &self.options,
-            &mut self.app,
-            client,
-            &mut self.events,
-            |app| {
-                observer.send_replace(frame(app));
-                Ok(())
-            },
-        )
-        .await
+}
+
+struct MockIo<'a> {
+    events: &'a mut UnboundedReceiver<std::io::Result<Event>>,
+    observer: watch::Sender<Frame>,
+    copied: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    osc52_written: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    editor: Box<
+        dyn FnMut(String) -> BoxFuture<'static, Result<String, crate::editor::EditorError>> + Send,
+    >,
+}
+
+impl super::LoopIo for MockIo<'_> {
+    fn next_event(&mut self) -> BoxFuture<'_, Option<std::io::Result<Event>>> {
+        self.events.next().boxed()
+    }
+
+    fn draw(&mut self, app: &mut App) -> anyhow::Result<()> {
+        self.observer.send_replace(frame(app));
+        Ok(())
+    }
+
+    fn copy_text(
+        &mut self,
+        text: String,
+    ) -> BoxFuture<'static, Result<crate::clipboard::CopyOutcome, crate::clipboard::CopyError>>
+    {
+        let mut guard = self.copied.lock().unwrap();
+        // 第 3 次复制模拟无本地图形会话/兜底走 OSC 52，其余模拟本机系统剪贴板成功。
+        let outcome = if guard.len() == 2 {
+            crate::clipboard::CopyOutcome::Osc52(crate::clipboard::encode_osc52(&text).unwrap())
+        } else {
+            crate::clipboard::CopyOutcome::SystemClipboard
+        };
+        guard.push(text);
+        std::future::ready(Ok(outcome)).boxed()
+    }
+
+    fn write_osc52(&mut self, sequence: &str) {
+        self.osc52_written.lock().unwrap().push(sequence.to_owned());
+    }
+
+    fn begin_editor(
+        &mut self,
+        content: String,
+    ) -> anyhow::Result<BoxFuture<'static, Result<String, crate::editor::EditorError>>> {
+        Ok((self.editor)(content))
+    }
+
+    fn finish_editor(&mut self) -> anyhow::Result<()> {
+        Ok(())
     }
 }
+impl Harness {
+    async fn run(&mut self, client: &LocalClient) -> LoopExit {
+        self.run_with_editor(client, |text| std::future::ready(Ok(text)).boxed())
+            .await
+    }
+
+    async fn run_with_editor<F>(&mut self, client: &LocalClient, editor: F) -> LoopExit
+    where
+        F: FnMut(String) -> BoxFuture<'static, Result<String, crate::editor::EditorError>>
+            + Send
+            + 'static,
+    {
+        let copied = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let osc52 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        self.run_with_io(client, copied, osc52, editor).await
+    }
+
+    async fn run_with_io<F>(
+        &mut self,
+        client: &LocalClient,
+        copied: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        osc52_written: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        editor: F,
+    ) -> LoopExit
+    where
+        F: FnMut(String) -> BoxFuture<'static, Result<String, crate::editor::EditorError>>
+            + Send
+            + 'static,
+    {
+        let mut io = MockIo {
+            events: &mut self.events,
+            observer: self.observer.clone(),
+            copied,
+            osc52_written,
+            editor: Box::new(editor),
+        };
+        run_loop(&self.options, &mut self.app, client, &mut io).await
+    }
+}
+
 impl Remote {
     fn press(&self, code: KeyCode, modifiers: KeyModifiers) {
         self.keys
@@ -1716,8 +1792,8 @@ impl Remote {
             .unwrap_or_else(|_| {
                 let frame = self.frames.borrow();
                 panic!(
-                    "等待帧超时：panel={} statusline={} input={} dock={}",
-                    frame.panel, frame.statusline, frame.input, frame.dock
+                    "等待帧超时：panel={} title={} input={} dock={}",
+                    frame.panel, frame.title, frame.input, frame.dock
                 )
             })
             .unwrap()
@@ -1869,7 +1945,7 @@ async fn metering_waits_for_position_and_counts_retries_and_steps_once() {
         assert_eq!(usage.output.known, Some(200));
         assert_eq!(usage.cache_read.known, Some(900));
         assert_eq!(usage.partial_attempts, 1);
-        assert!(closed.statusline.contains("缓存 45%"));
+        assert!(closed.title.contains("缓存 45%"));
         let cost = usage.cost.known.unwrap();
         assert!((cost.usd - 0.07).abs() < 1e-12);
         assert!(!cost.exact);
@@ -1891,13 +1967,9 @@ async fn ctrl_c_hint_expiry_redraws_without_input() {
     let remote = h.remote.clone();
     let driver = async {
         remote.ctrl('c');
-        let shown = remote
-            .wait(|f| f.statusline.contains("再按 Ctrl+C 退出"))
-            .await;
+        let shown = remote.wait(|f| f.title.contains("再按 Ctrl+C 退出")).await;
         tokio::time::advance(CTRL_C_WINDOW + FRAME).await;
-        let cleared = remote
-            .wait(|f| !f.statusline.contains("再按 Ctrl+C 退出"))
-            .await;
+        let cleared = remote.wait(|f| !f.title.contains("再按 Ctrl+C 退出")).await;
         assert_eq!(cleared.input, shown.input);
         assert_eq!(cleared.phase, shown.phase);
         assert_eq!(cleared.text, shown.text);
@@ -2355,7 +2427,7 @@ async fn model_and_effort_panels_configure_session_and_submit_uses_configured_he
             settings_version: settings_version(0x10),
             ..head(0, None, false)
         })]);
-        remote.wait(|f| f.statusline.contains("unused")).await;
+        remote.wait(|f| f.title.contains("unused")).await;
         remote.line("/effort");
         remote.wait(|f| f.panel.contains("先用 /model")).await;
         remote.press(KeyCode::Esc, KeyModifiers::NONE);
@@ -2383,7 +2455,7 @@ async fn model_and_effort_panels_configure_session_and_submit_uses_configured_he
         assert_eq!(first_cfg["effort"], Value::Null);
         assert_eq!(first_cfg["agent"], Value::Null);
         remote
-            .wait(|f| f.statusline.contains("chosen") && !f.panel.contains("MODEL"))
+            .wait(|f| f.title.contains("chosen") && !f.panel.contains("MODEL"))
             .await;
         remote.line("/effort");
         let seen = peer.wait(|s| count(s, "models") == 2).await;
@@ -2402,7 +2474,7 @@ async fn model_and_effort_panels_configure_session_and_submit_uses_configured_he
         assert_eq!(second_cfg["model"], Value::Null);
         assert_eq!(second_cfg["effort"], json!("off"));
         remote
-            .wait(|f| f.statusline.contains("off") && !f.panel.contains("EFFORT"))
+            .wait(|f| f.title.contains("off") && !f.panel.contains("EFFORT"))
             .await;
         remote.line("selected prompt");
         let seen = peer.wait(|s| count(s, "submit") == 1).await;
@@ -2420,7 +2492,7 @@ async fn model_and_effort_panels_configure_session_and_submit_uses_configured_he
         assert!(request.get("agent").is_none());
         let rejected = remote.wait(|f| f.dock.contains("chosen busy")).await;
         assert_eq!(rejected.input, "selected prompt");
-        assert!(rejected.statusline.contains("chosen") && rejected.statusline.contains("off"));
+        assert!(rejected.title.contains("chosen") && rejected.title.contains("off"));
         remote.press(KeyCode::Esc, KeyModifiers::NONE);
         remote.press(KeyCode::Esc, KeyModifiers::NONE);
         remote.ctrl('d');
@@ -2510,7 +2582,7 @@ async fn head_change_retargets_effort_and_ignores_old_results_while_new_query_is
             initial.settings_version = settings_version(0x11);
             view_tx.push([head_reply(initial)]);
             remote
-                .wait(|f| f.statusline.contains("pending") && f.statusline.contains("low"))
+                .wait(|f| f.title.contains("pending") && f.title.contains("low"))
                 .await;
             remote.line("/effort");
             let seen = peer.wait(|s| count(s, "models") == 1).await;
@@ -2546,9 +2618,9 @@ async fn head_change_retargets_effort_and_ignores_old_results_while_new_query_is
             );
             let retargeted = remote
                 .wait(|f| {
-                    f.statusline.contains("head-c-arrived")
-                        && f.statusline.contains("current")
-                        && f.statusline.contains("off")
+                    f.title.contains("head-c-arrived")
+                        && f.title.contains("current")
+                        && f.title.contains("off")
                         && f.text.contains("current answer")
                 })
                 .await;
@@ -2583,9 +2655,7 @@ async fn head_change_retargets_effort_and_ignores_old_results_while_new_query_is
                 after_enter.panel.contains("EFFORT") && after_enter.panel.contains("加载中"),
                 "加载时 Enter 不选定旧候选"
             );
-            assert!(
-                after_enter.statusline.contains("off") && !after_enter.statusline.contains("low")
-            );
+            assert!(after_enter.title.contains("off") && !after_enter.title.contains("low"));
             let mut result = model_reply(&json!({"target":"other/current"}));
             result["value"]["models"][0]["supported_efforts"] = json!(["max"]);
             new_tx.send(result).unwrap();
@@ -2704,7 +2774,7 @@ async fn configure_in_flight_blocks_submit_and_only_latest_generation_applies() 
                 settings_version: settings_version(0x10),
                 ..head(0, None, false)
             })]);
-            remote.wait(|f| f.statusline.contains("unused")).await;
+            remote.wait(|f| f.title.contains("unused")).await;
 
             // 第一次 /model 选择并发出在途 configure C1。
             remote.line("/model");
@@ -2763,7 +2833,7 @@ async fn configure_in_flight_blocks_submit_and_only_latest_generation_applies() 
             }
             let after_c1 = remote.processed().await;
             assert!(
-                !after_c1.statusline.contains("chosen"),
+                !after_c1.title.contains("chosen"),
                 "面板与状态行不采用非最新代次 C1 的回复"
             );
             assert!(
@@ -2785,7 +2855,7 @@ async fn configure_in_flight_blocks_submit_and_only_latest_generation_applies() 
                 ))
                 .unwrap();
             remote
-                .wait(|f| f.statusline.contains("chosen") && f.statusline.contains("off"))
+                .wait(|f| f.title.contains("chosen") && f.title.contains("off"))
                 .await;
 
             // 全部 configure 完成后手动提交，携带最新代次 C2 的版本。
@@ -2864,9 +2934,7 @@ async fn submit_before_first_watch_head_carries_startup_head_version() {
     let remote = h.remote.clone();
     let driver = async {
         peer.wait(|s| count(s, "watch") == 1).await;
-        remote
-            .wait(|f| f.statusline.contains("readonly-agent"))
-            .await;
+        remote.wait(|f| f.title.contains("readonly-agent")).await;
 
         // 推迟首个 watch 会话头到达，此时按 Enter 立即提交。
         remote.line("before first watch head");
@@ -3051,8 +3119,13 @@ async fn idle_submit_preflight_failure_preserves_input_draft_and_never_sends() {
             .lines()
             .position(|l| l.contains("comment target"))
             .expect("对话记录中应包含评论目标行");
-        for _ in 0..(total - target_row) {
-            remote.press(KeyCode::Up, KeyModifiers::NONE);
+        for step_idx in 0..(total - target_row) {
+            let mods = if step_idx == 0 {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            remote.press(KeyCode::Up, mods);
         }
         remote.press(KeyCode::Enter, KeyModifiers::NONE);
         remote
@@ -3072,7 +3145,7 @@ async fn idle_submit_preflight_failure_preserves_input_draft_and_never_sends() {
         remote.press(KeyCode::Enter, KeyModifiers::NONE);
         let shown = remote.wait(|f| !f.dock.is_empty()).await;
         assert!(
-            shown.panel.contains("── ERROR ─"),
+            shown.panel.contains("── ERROR "),
             "预检未通过应在底部区域暂驻错误状态：{}",
             shown.panel
         );
@@ -3090,7 +3163,7 @@ async fn idle_submit_preflight_failure_preserves_input_draft_and_never_sends() {
             shown.text
         );
         assert_eq!(
-            shown.text.matches("── USER ").count(),
+            shown.text.matches("── PROMPT ").count(),
             1,
             "对话记录中不应出现新的用户消息块"
         );
@@ -3260,7 +3333,7 @@ async fn modified_image_file_after_paste_blocks_submit_and_preserves_input() {
         remote.press(KeyCode::Enter, KeyModifiers::NONE);
         let shown = remote.wait(|f| !f.dock.is_empty()).await;
         assert!(
-            shown.panel.contains("── ERROR ─"),
+            shown.panel.contains("── ERROR "),
             "图片内容改变时应在 Dock 暂驻错误：{}",
             shown.panel
         );
@@ -3328,7 +3401,7 @@ async fn deleted_image_file_after_paste_blocks_submit_and_preserves_input() {
         remote.press(KeyCode::Enter, KeyModifiers::NONE);
         let shown = remote.wait(|f| !f.dock.is_empty()).await;
         assert!(
-            shown.panel.contains("── ERROR ─"),
+            shown.panel.contains("── ERROR "),
             "图片被删除时应在 Dock 暂驻错误：{}",
             shown.panel
         );
@@ -3659,13 +3732,23 @@ fn retry_replaces_one_body_and_only_marks_an_incomplete_closing() {
         app.apply_view(entry_update(first().sent().entry()));
         app.apply_view(text(2, 1, 0, &[("思考", true)]));
         assert_eq!(app.activity(), Activity::Retrying);
-        assert_eq!(app.blocks.len(), 3);
-        assert!(matches!(&app.blocks[1], Block::Assistant(text) if text == "片段甲"));
+        assert_eq!(app.blocks.len(), 4);
+        assert!(matches!(
+            &app.blocks[1],
+            Block::Reasoning { text, live: true } if text == "思考"
+        ));
+        assert!(matches!(&app.blocks[2], Block::Assistant(text) if text == "片段甲"));
+        assert_eq!(app.blocks.entries[2].id, body_id);
         if outcome != "cancelled" {
             app.apply_view(text(2, 1, "思考".len(), &[("片段乙", false)]));
             assert_eq!(app.activity(), Activity::Generating);
-            assert_eq!(app.blocks.len(), 3);
-            assert!(matches!(&app.blocks[1], Block::Assistant(text) if text == "片段乙"));
+            assert_eq!(app.blocks.len(), 4);
+            assert!(matches!(
+                &app.blocks[1],
+                Block::Reasoning { text, live: false } if text == "思考"
+            ));
+            assert!(matches!(&app.blocks[2], Block::Assistant(text) if text == "片段乙"));
+            assert_eq!(app.blocks.entries[2].id, body_id);
         }
         let last = match outcome {
             "completed" => first().completed_attempt(1).text("片段乙完成").finished(),
@@ -3745,4 +3828,730 @@ fn retry_replaces_one_body_and_only_marks_an_incomplete_closing() {
             expected_blocks
         );
     }
+}
+
+#[tokio::test]
+async fn ctrl_g_external_editor_drains_live_view_keeps_input_on_abort_and_applies_edits() {
+    let views = Views::default();
+    let view_tx = views.clone();
+    let peer = Peer::start(move |req| match req["operation"].as_str().unwrap() {
+        "watch" => views.subscribe(),
+        other => panic!("unexpected op {other}"),
+    });
+    let client = peer.client.clone();
+
+    let mut h = Harness::new(true);
+    let remote = h.remote.clone();
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let gate_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(gate_rx)));
+    let call_idx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_idx_for_ed = call_idx.clone();
+    let gate_for_ed = gate_cell.clone();
+
+    let driver = async move {
+        peer.wait(|s| count(s, "watch") == 1).await;
+        // 1. 第一次粘贴 6 行文本（触发折叠）后按 Ctrl+G，外部编辑器非零退出时保留原输入并显示警告。
+        remote
+            .keys
+            .unbounded_send(Ok(Event::Paste("1\n2\n3\n4\n5\n6".into())))
+            .unwrap();
+        remote.wait(|f| f.panel.contains("[PASTED 1 · 6 行]")).await;
+        remote.ctrl('g');
+        let aborted = remote.wait(|f| !f.dock.is_empty()).await;
+        assert!(
+            aborted
+                .dock
+                .contains("警告：外部编辑器未正常退出，输入保持原样"),
+            "{}",
+            aborted.dock
+        );
+        assert_eq!(aborted.input, "1\n2\n3\n4\n5\n6");
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
+        remote.wait(|f| f.dock.is_empty()).await;
+
+        // 2. 第二次按 Ctrl+G：编辑器挂起期间后台 watch 流入完整一轮条目，编辑器退出后立即看到流式内容与回填的新输入。
+        remote.ctrl('g');
+        let closed = lattice_local::new_turn_id();
+        view_tx.push([
+            head_reply(head(2, Some(closed), false)),
+            entry_reply(user(1, closed, 1, "while-in-editor")),
+            entry_reply(
+                step(2, closed, 0)
+                    .text("background reply")
+                    .finished()
+                    .entry(),
+            ),
+        ]);
+        let _ = gate_tx.send(());
+        let resumed = remote
+            .wait(|f| {
+                f.input == "edited in $EDITOR\nsecond line" && f.text.contains("background reply")
+            })
+            .await;
+        assert!(resumed.panel.contains("edited in $EDITOR"));
+        remote.ctrl('c');
+        remote.ctrl('c');
+    };
+
+    let ((), exit) = bounded(LOOP_LIMIT, async {
+        tokio::join!(
+            driver,
+            h.run_with_editor(&client, move |initial| {
+                let idx = call_idx_for_ed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let gate = gate_for_ed.lock().unwrap().take();
+                async move {
+                    if idx == 0 {
+                        assert_eq!(initial, "1\n2\n3\n4\n5\n6\n");
+                        Err(crate::editor::EditorError::Aborted)
+                    } else {
+                        if let Some(rx) = gate {
+                            let _ = rx.await;
+                        }
+                        Ok("edited in $EDITOR\nsecond line\n".into())
+                    }
+                }
+                .boxed()
+            })
+        )
+    })
+    .await;
+    assert!(exit.result.is_ok());
+}
+
+#[tokio::test]
+async fn slash_completion_in_dock_navigates_completes_and_dismisses() {
+    let views = Views::default();
+    let peer = Peer::start(move |req| match req["operation"].as_str().unwrap() {
+        "watch" => views.subscribe(),
+        "submit" => Reply::Now(accepted_reply_at(req, &[1], 2)),
+        other => panic!("unexpected op {other}"),
+    });
+    let client = peer.client.clone();
+
+    let mut h = Harness::new(true);
+    let remote = h.remote.clone();
+    let driver = async move {
+        peer.wait(|s| count(s, "watch") == 1).await;
+
+        // 1. 输入 `/` 弹出实时命令候选，标题切为 `SLASH`，候选与第 0 列对齐且右端显示 `Tab 补全 · Esc 收起`；
+        // 按 ↓ 选中 `/effort` 后按 Tab 填入仍保持 `SLASH`；再清空后恢复 `PROMPT`。
+        remote.press(KeyCode::Char('/'), KeyModifiers::NONE);
+        let slash_menu = remote
+            .wait(|f| {
+                f.panel.contains(" SLASH ")
+                    && f.panel.contains("Tab 补全 · Esc 收起")
+                    && f.panel.lines().any(|l| l.starts_with("  /model  "))
+            })
+            .await;
+        assert!(!slash_menu.panel.contains(" PROMPT "));
+        assert!(!slash_menu.panel.contains("候选"));
+        assert!(!slash_menu.panel.contains('▸'));
+        assert!(
+            slash_menu
+                .panel
+                .lines()
+                .any(|l| l.starts_with("  /effort  "))
+        );
+        remote.press(KeyCode::Down, KeyModifiers::NONE);
+        remote.press(KeyCode::Tab, KeyModifiers::NONE);
+        let filled = remote
+            .wait(|f| f.input == "/effort" && !f.panel.contains("Tab 补全"))
+            .await;
+        assert_eq!(filled.input, "/effort");
+        assert!(filled.panel.contains(" SLASH "));
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
+        let cleared = remote.wait(|f| f.input.is_empty()).await;
+        assert!(cleared.panel.contains(" PROMPT "));
+
+        // 2. 输入 `/h` 按 Enter 直接打开 HELP 面板；翻看历史经过 `/help` 时抑制自动弹出补全。
+        remote.press(KeyCode::Char('/'), KeyModifiers::NONE);
+        remote.press(KeyCode::Char('h'), KeyModifiers::NONE);
+        remote
+            .wait(|f| f.panel.lines().any(|l| l.starts_with("  /help  ")))
+            .await;
+        remote.press(KeyCode::Enter, KeyModifiers::NONE);
+        remote.wait(|f| f.panel.contains("── HELP")).await;
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
+        remote.wait(|f| !f.panel.contains("── HELP")).await;
+
+        remote.press(KeyCode::Up, KeyModifiers::NONE);
+        let recalled_help = remote
+            .wait(|f| f.input == "/help" && !f.panel.contains("Tab 补全"))
+            .await;
+        assert_eq!(recalled_help.input, "/help");
+        assert!(recalled_help.panel.contains(" SLASH "));
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
+        remote.wait(|f| f.input.is_empty()).await;
+
+        // 3. 补全展开时第一次按 Esc 只收起候选列表、保留已输入文字；第二次按 Esc 清空输入。
+        remote.press(KeyCode::Char('/'), KeyModifiers::NONE);
+        remote.press(KeyCode::Char('m'), KeyModifiers::NONE);
+        remote
+            .wait(|f| f.panel.contains("Tab 补全") && f.input == "/m")
+            .await;
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
+        let dismissed = remote
+            .wait(|f| !f.panel.contains("Tab 补全") && f.input == "/m")
+            .await;
+        assert_eq!(dismissed.input, "/m");
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
+        remote.wait(|f| f.input.is_empty()).await;
+
+        remote.ctrl('c');
+        remote.ctrl('c');
+    };
+
+    let ((), exit) = bounded(LOOP_LIMIT, async { tokio::join!(driver, h.run(&client)) }).await;
+    assert!(exit.result.is_ok());
+}
+
+#[tokio::test]
+async fn smooth_scroll_vim_browse_block_jump_and_clean_borderless_copy() {
+    let views = Views::default();
+    let view_tx = views.clone();
+    let peer = Peer::start(move |req| match req["operation"].as_str().unwrap() {
+        "watch" => views.subscribe(),
+        "history" => Reply::Now(response(
+            "history",
+            json!({"entries": [], "has_more": false}),
+        )),
+        other => panic!("unexpected op {other}"),
+    });
+    let client = peer.client.clone();
+
+    let mut h = Harness::new(false);
+    // 窄宽度迫使正文和代码块均发生软折行（产生 `┆ ` 续行），验证复制结果绝不含框线与软折行。
+    h.app.term_width = 28;
+    h.app.term_height = 10;
+    let copied = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let copied_for_driver = copied.clone();
+    let osc52_written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let osc52_for_driver = osc52_written.clone();
+    let remote = h.remote.clone();
+
+    let reply_markdown = "第一段较长的说明文字，用于在窄屏下触发自动软折行。\n\n```makefile\nbuild:\n\tcargo build --release --all-targets\n```\n\n收尾段落确认。";
+    let expected_code = "build:\n\tcargo build --release --all-targets";
+
+    let driver = async move {
+        peer.wait(|s| count(s, "watch") == 1).await;
+        let turn_id = numbered_turn(1);
+        let mut initial = head(2, Some(turn_id), false);
+        initial.has_older = Some(true);
+        view_tx.push([
+            head_reply(initial),
+            entry_reply(user(1, turn_id, 1, "如何构建发布版？")),
+            entry_reply(step(2, turn_id, 0).text(reply_markdown).finished().entry()),
+        ]);
+        remote.wait(|f| f.text.contains("收尾段落确认")).await;
+
+        // 1. 输入区下按 Ctrl+Y 直接复制最近一条已关闭助手回复原文，标题线显示 `已复制回复`；
+        // 带 SHIFT 的 Ctrl+Shift+Y 与 Ctrl+Shift+C 不触发复制或取消，也不向输入区插入字符。
+        remote.press(
+            KeyCode::Char('Y'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        remote.press(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        let after_ctrl_shift = remote.processed().await;
+        assert!(after_ctrl_shift.input.is_empty());
+        assert!(copied_for_driver.lock().unwrap().is_empty());
+        assert!(
+            !after_ctrl_shift.title.contains("再按 Ctrl+C 退出"),
+            "Ctrl+Shift+C 不得触发 Ctrl+C 退出计时"
+        );
+
+        remote.ctrl('y');
+        remote.wait(|f| f.title.contains("已复制回复")).await;
+        assert_eq!(
+            copied_for_driver.lock().unwrap().as_slice(),
+            &[reply_markdown.to_owned()]
+        );
+
+        // 2. Shift+PageUp 半页上滚暂停跟随，Ctrl+Home 跳到顶部触发更早历史读取，Ctrl+End 回到底部恢复跟随。
+        remote.press(KeyCode::PageUp, KeyModifiers::SHIFT);
+        remote.wait(|f| f.title.contains("↓ ")).await;
+        remote.press(KeyCode::Home, KeyModifiers::CONTROL);
+        peer.wait(|s| count(s, "history") == 1).await;
+        remote.press(KeyCode::End, KeyModifiers::CONTROL);
+        remote.wait(|f| !f.title.contains("↓ ")).await;
+
+        // 3. Shift+↑ 进入浏览光标（落在末行结局状态行，属不可评论位置）：
+        // 不显示 `y 复制`、按 `y`/`Y` 不触发复制，且连按 `j` 夹紧在末行不误退回输入区打字。
+        remote.press(KeyCode::Up, KeyModifiers::SHIFT);
+        let on_closing = remote.wait(|f| f.title.contains("此处不可评论")).await;
+        assert!(!on_closing.title.contains("y 复制"));
+        remote.press(KeyCode::Char('y'), KeyModifiers::NONE);
+        remote.press(KeyCode::Char('Y'), KeyModifiers::NONE);
+        remote.press(KeyCode::Char('j'), KeyModifiers::NONE);
+        remote.press(KeyCode::Char('j'), KeyModifiers::NONE);
+        let after_j = remote.processed().await;
+        assert_eq!(
+            copied_for_driver.lock().unwrap().len(),
+            1,
+            "不可评论位置按 y / Y 不得触发复制"
+        );
+        assert!(
+            after_j.input.is_empty(),
+            "浏览态末行按 j 不得退回输入区打字：{}",
+            after_j.input
+        );
+
+        // 4. 按 `[` 按块向前跳：先跳到收尾段落，再跳一次直接落入 makefile 代码块首行！
+        remote.press(KeyCode::Char('['), KeyModifiers::NONE);
+        remote.press(KeyCode::Char('['), KeyModifiers::NONE);
+        remote
+            .wait(|f| f.title.contains("Enter 评论 · y 复制代码"))
+            .await;
+
+        // 按 `y` 复制无框线、无软折行且保留真实制表符的代码块（本机剪贴板成功时不发 OSC 52）；
+        // 再按 `Y` 模拟无本地图形会话兜底走 OSC 52，此时才写出 OSC 52 序列。
+        remote.press(KeyCode::Char('y'), KeyModifiers::NONE);
+        remote.wait(|f| f.title.contains("已复制代码块")).await;
+        assert_eq!(
+            copied_for_driver.lock().unwrap().last().map(String::as_str),
+            Some(expected_code)
+        );
+        assert!(
+            osc52_for_driver.lock().unwrap().is_empty(),
+            "系统剪贴板成功时不得重复发送 OSC 52"
+        );
+
+        remote.press(KeyCode::Char('Y'), KeyModifiers::NONE);
+        remote
+            .wait(|f| f.title.contains("已通过 OSC 52 发送复制"))
+            .await;
+        assert_eq!(
+            copied_for_driver.lock().unwrap().last().map(String::as_str),
+            Some(reply_markdown)
+        );
+        assert_eq!(
+            osc52_for_driver.lock().unwrap().as_slice(),
+            &[crate::clipboard::encode_osc52(reply_markdown).unwrap()],
+            "仅在走 OSC 52 分支时才写出终端序列"
+        );
+
+        // 5. `Ctrl+U` / `Ctrl+D` 半页移动与 `g` / `G` 首尾跳转后按 Esc 回到输入区。
+        remote.ctrl('u');
+        remote.ctrl('d');
+        remote.press(KeyCode::Char('g'), KeyModifiers::NONE);
+        remote.press(KeyCode::Char('G'), KeyModifiers::NONE);
+        remote.press(KeyCode::Esc, KeyModifiers::NONE);
+        remote
+            .wait(|f| !f.title.contains("此处不可评论") && !f.title.contains("Enter 评论"))
+            .await;
+
+        remote.ctrl('d');
+    };
+
+    let ((), exit) = bounded(LOOP_LIMIT, async {
+        tokio::join!(
+            driver,
+            h.run_with_io(&client, copied, osc52_written, |text| {
+                std::future::ready(Ok(text)).boxed()
+            })
+        )
+    })
+    .await;
+    assert!(exit.result.is_ok());
+    assert!(
+        crate::view::transcript_lines(&h.app, 28)
+            .iter()
+            .any(|line| line.to_string().starts_with("┆ ")),
+        "宽度 28 下代码块确实产生了 `┆ ` 软折行续行，但 `y` 复制结果无任何框线与软折行"
+    );
+}
+
+#[test]
+fn reasoning_preview_auto_fold_browse_toggle_and_global_ctrl_o() {
+    let mut h = Harness::new(false);
+    let app = &mut h.app;
+    app.term_width = 100;
+    app.term_height = 40;
+    let id = lattice_local::new_turn_id();
+
+    open_view(
+        app,
+        head(2, Some(id), true),
+        vec![user(1, id, 1, "帮我查一下"), step(2, id, 0).sent().entry()],
+    );
+    // 纯空白推理不产生思考块，也不抢占 Waiting 状态。
+    app.apply_view(text(2, 0, 0, &[("  \n\t ", true)]));
+    assert_eq!(app.activity(), Activity::Waiting);
+    assert!(
+        !app.blocks
+            .iter()
+            .any(|block| matches!(block, Block::Reasoning { .. }))
+    );
+
+    // 流式 Reasoning 到达后进入 Thinking，显示动态预览与最近 3 个非空行。
+    let live_reasoning = "第一行思路\n第二行思路\n\n第三行思路\n第四行思路\n第五行思路";
+    app.apply_view(text(2, 0, 0, &[(live_reasoning, true)]));
+    assert_eq!(app.activity(), Activity::Thinking);
+    let screen = draw_screen(app);
+    let lines = screen.lines().collect::<Vec<_>>();
+    let title = lines
+        .iter()
+        .rposition(|line| line.starts_with("── "))
+        .unwrap();
+    assert!(
+        lines[title - 1].starts_with("⠋ 思考中") && !lines[title].contains("思考中"),
+        "流式推理时运行状态应显示在输入区标题线上一行：{screen}"
+    );
+    assert!(screen.contains("▸ ⠋ 思考中 · 6 行"), "{screen}");
+    assert!(
+        screen.contains("  ▎ 第三行思路")
+            && screen.contains("  ▎ 第四行思路")
+            && screen.contains("  ▎ 第五行思路"),
+        "流式预览应展示最近 3 个非空视觉行：{screen}"
+    );
+    assert!(
+        !screen.contains("第一行思路") && !screen.contains("第二行思路"),
+        "流式预览不应展开全部较早行：{screen}"
+    );
+
+    // 浏览光标跳到思考块上，状态行提示“Enter 展开思考”，按 Enter 展开且在正文流式到达与持久替换后保持展开。
+    comment_browse(app, "▸ ⠋ 思考中 · 6 行");
+    let screen = draw_screen(app);
+    assert!(
+        dock_title_of(&screen).contains("Enter 展开思考"),
+        "{screen}"
+    );
+    app.apply_action(KeyAction::Submit);
+    let screen = draw_screen(app);
+    assert!(screen.contains("▾ ⠋ 思考中 · 6 行"), "{screen}");
+    assert!(
+        screen.contains("  ▎ 第一行思路") && screen.contains("  ▎ 第五行思路"),
+        "单块展开后应展示全部思考行：{screen}"
+    );
+    assert!(
+        dock_title_of(&screen).contains("Enter 折叠思考"),
+        "{screen}"
+    );
+
+    // 思考块不可评论且不可按 y 复制。
+    app.apply_action(KeyAction::Insert('y'));
+    assert!(app.copy_request.is_none(), "思考块不应触发 y 复制");
+
+    // 可见正文开始输出后切入 Generating，但用户手动展开的单块覆盖依然保留。
+    app.apply_view(text(
+        2,
+        0,
+        live_reasoning.len(),
+        &[("这是回答正文。", false)],
+    ));
+    assert_eq!(app.activity(), Activity::Generating);
+    let screen = draw_screen(app);
+    assert!(
+        screen.contains("▾ 思考 · 6 行") && screen.contains("  ▎ 第一行思路"),
+        "可见正文开始后手动展开的思考块应保留展开态：{screen}"
+    );
+
+    // Step 持久化完成并附带第二步思考块：第一步通过稳定 BlockId 保持展开，第二步默认折叠为单行摘要。
+    let step1_done = step(2, id, 0)
+        .completed_attempt(1)
+        .parts(json!([
+            {"semantic": {"reasoning": {"text": live_reasoning}}},
+            {"semantic": {"text": {"text": "这是第一步正文。"}}}
+        ]))
+        .continued()
+        .entry();
+    let step2_done = step(3, id, 1)
+        .completed_attempt(1)
+        .parts(json!([
+            {"semantic": {"reasoning": {"text": "第二步思考首行\n第二步思考次行"}}},
+            {"semantic": {"text": {"text": "这是最终正文。"}}}
+        ]))
+        .finished()
+        .entry();
+    app.apply_view(LocalUpdate::Head(head(3, Some(id), false)));
+    app.apply_view(entry_update(step1_done));
+    app.apply_view(entry_update(step2_done));
+
+    let screen = draw_screen(app);
+    assert!(
+        screen.contains("▾ 思考 · 6 行") && screen.contains("  ▎ 第一行思路"),
+        "持久替换后第一步手动展开的思考块仍应保留展开态：{screen}"
+    );
+    assert!(
+        screen.contains("▸ 思考 · 2 行 · 第二步思考首行") && !screen.contains("第二步思考次行"),
+        "未手动展开的持久思考块应自动折叠为单行摘要：{screen}"
+    );
+
+    // 浏览态在思考块上按 Space 可原地折叠，且 `[`/`]` 按块跳转可落到思考块上。
+    comment_browse(app, "▾ 思考 · 6 行");
+    app.apply_action(KeyAction::Insert(' '));
+    let screen = draw_screen(app);
+    assert!(
+        screen.contains("▸ 思考 · 6 行 · 第一行思路") && !screen.contains("第五行思路"),
+        "Space 应折叠当前思考块：{screen}"
+    );
+    assert!(
+        dock_title_of(&screen).contains("Enter 展开思考"),
+        "{screen}"
+    );
+
+    // Ctrl+O 全局展开/折叠全部思考块，并清除单块覆盖。
+    app.apply_action(KeyAction::Clear); // 回到输入区
+    app.apply_action(KeyAction::ToggleReasoning);
+    let screen = draw_screen(app);
+    assert!(
+        screen.contains("▾ 思考 · 6 行")
+            && screen.contains("  ▎ 第五行思路")
+            && screen.contains("▾ 思考 · 2 行")
+            && screen.contains("  ▎ 第二步思考次行"),
+        "Ctrl+O 应展开全部思考块：{screen}"
+    );
+
+    // 评论编辑期间 Ctrl+O 不切换全局思考折叠，不干扰草稿编辑。
+    comment_browse(app, "这是最终正文。");
+    app.apply_action(KeyAction::Submit);
+    assert!(app.drafts.is_editing());
+    app.apply_action(KeyAction::ToggleReasoning);
+    assert!(app.reasoning_expanded, "评论编辑中 Ctrl+O 不应切换思考折叠");
+    app.apply_action(KeyAction::Clear);
+
+    // 再次 Ctrl+O 全局折叠全部思考块。
+    app.apply_action(KeyAction::ToggleReasoning);
+    let screen = draw_screen(app);
+    assert!(
+        !app.reasoning_expanded
+            && screen.contains("▸ 思考 · 6 行 · 第一行思路")
+            && screen.contains("▸ 思考 · 2 行 · 第二步思考首行")
+            && !screen.contains("  ▎ "),
+        "再次 Ctrl+O 应全部折叠：{screen}"
+    );
+}
+
+#[test]
+fn act_summary_expand_subcalls_output_browse_toggle_and_global_ctrl_t() {
+    let mut h = Harness::new(false);
+    let app = &mut h.app;
+    app.term_width = 100;
+    app.term_height = 44;
+    let id = lattice_local::new_turn_id();
+    let inv = invocation(1);
+    let script = "# 检查 rg\nr = lattice.dev.run([\"rg\", \"长输出\"], cwd=\"lattice\", check=False)\nprint(\"hits:\", r.code)\n";
+    let args_digest = "070c86eb05de64ffdb064920e9782a65f5cdbb58936b66666ef608f94c5d4b37";
+    let val_digest = "5be2cddf5bfef0dc25df9d49fc73aa38c2414aa7b65dc5efa990d9d98129105b";
+
+    let make_act_step = |done: bool, too_large: bool| -> ConversationEntry {
+        let (slot_progress, outcome, material, result_payload, progress, summary) = if !done {
+            (
+                json!({"state": "started"}),
+                "indeterminate",
+                json!({"kind": "no_content"}),
+                json!({"outcome": "indeterminate", "payload": "no_result"}),
+                json!({"progress": "executing"}),
+                json!({"outcome": "failed", "notice": {"level": "error", "text": "provider failure"}, "progress": {"progress": "executing"}}),
+            )
+        } else if too_large {
+            let mat =
+                json!({"kind": "output_too_large", "digest": val_digest, "byte_length": 131072});
+            let payload_large =
+                json!({"kind": "output_too_large", "digest": val_digest, "byte_length": 131072});
+            (
+                json!({"state": "terminal", "outcome": "succeeded", "reason": null, "material": mat}),
+                "succeeded",
+                mat,
+                json!({"outcome": "succeeded", "payload": payload_large}),
+                json!({"progress": "closed", "end": {"end": "finish"}}),
+                json!({"outcome": "completed", "notice": null, "progress": {"progress": "closed", "end": {"end": "finish"}}}),
+            )
+        } else {
+            let val = json!({"printed": "hits: 2\n", "value": {"matched": 2}});
+            let mat = json!({"kind": "available", "digest": val_digest, "byte_length": 45});
+            (
+                json!({"state": "terminal", "outcome": "succeeded", "reason": null, "material": mat}),
+                "succeeded",
+                mat,
+                json!({
+                    "outcome": "succeeded",
+                    "payload": {
+                        "kind": "json",
+                        "value": val,
+                        "digest": val_digest,
+                        "byte_length": 45
+                    }
+                }),
+                json!({"progress": "closed", "end": {"end": "finish"}}),
+                json!({"outcome": "completed", "notice": null, "progress": {"progress": "closed", "end": {"end": "finish"}}}),
+            )
+        };
+        let subcall_args = r#"{"argv":["rg","长输出"],"check":false,"cwd":"lattice"}"#;
+        let subcall = lattice_local::SubcallRecord {
+            ordinal: 0,
+            node_name: "lattice".into(),
+            handle: "dev".into(),
+            method: "run".into(),
+            arguments_preview: subcall_args.into(),
+            arguments_bytes: subcall_args.len() as u64,
+            stage: if done {
+                lattice_local::SubcallStage::Settled {
+                    outcome: lattice_local::SubcallOutcome::Succeeded {
+                        content_bytes: Some(64),
+                    },
+                    effects: lattice_local::SubcallEffects::Complete { entries: vec![] },
+                }
+            } else {
+                lattice_local::SubcallStage::Dispatched
+            },
+        };
+        serde_json::from_value(json!({
+            "kind": "step",
+            "node": 2,
+            "step": {
+                "node": 2,
+                "key": {"turn_id": id, "ordinal": 0},
+                "progress": progress,
+                "end": if done { json!({"end":"finish"}) } else { json!({"end":"stop","cause":{"cause":"process_exit"}}) },
+                "attempts": [{
+                    "attempt": 0,
+                    "origin": {"protocol":"chat-completions","provider_id":"openai"},
+                    "progress": {"progress":"ended","end":{"end":"completed","finish_reason":{"kind":"stop","raw":"stop"}},"diagnostic":null},
+                    "end": {"end":"completed","finish_reason":{"kind":"stop","raw":"stop"},"step":{"session_id":SESSION,"turn_id":id,"model_step_ordinal":0}},
+                    "usage": null,
+                    "usage_kind": "partial",
+                    "cost": null,
+                    "retry_delay_ms": null
+                }],
+                "slots": [{
+                    "invocation_id": inv,
+                    "subcalls": [subcall],
+                    "binding": {
+                        "session_id": SESSION,
+                        "turn_id": id,
+                        "model_step_ordinal": 0,
+                        "part_ordinal": 0,
+                        "method": "act",
+                        "tool_identity": "act",
+                        "arguments_digest": args_digest
+                    },
+                    "progress": slot_progress,
+                    "outcome": outcome,
+                    "reason": null,
+                    "material": material
+                }],
+                "updated_at": "2026-01-01T00:00:00Z"
+            },
+            "agent_name": "neko",
+            "reply": {
+                "assistant": {
+                    "role": "assistant",
+                    "provider_origin": {"protocol":"chat-completions","provider_id":"openai"},
+                    "parts": [
+                        {"semantic": {"tool_call": {"call": {
+                            "invocation_id": inv,
+                            "provider_call_id": "call_1",
+                            "name": "act",
+                            "arguments": {"script": script},
+                            "arguments_digest": args_digest,
+                            "address": {"message":{"session_id":SESSION,"turn_id":id,"model_step_ordinal":0},"part_ordinal":0}
+                        }}}},
+                        {"semantic": {"text": {"text": "测试已完成。"}}}
+                    ]
+                },
+                "results": [{
+                    "invocation_id": inv,
+                    "name": "act",
+                    "payload": result_payload
+                }]
+            },
+            "retries": [],
+            "summary": summary
+        }))
+        .unwrap()
+    };
+
+    // 1. 运行中：折叠态展示可读摘要而非 `{"script":"..."}`。
+    open_view(
+        app,
+        head(2, Some(id), true),
+        vec![user(1, id, 1, "跑下测试"), make_act_step(false, false)],
+    );
+    let screen = draw_screen(app);
+    assert!(
+        screen.contains(r#"⠋ act · 3 行 · r = lattice.dev.run(["rg", "长输出"]"#)
+            && screen.contains("· 运行中"),
+        "运行中 act 应以可读 Starlark 摘要展示：{screen}"
+    );
+    assert!(!screen.contains(r#"{"script""#), "{screen}");
+
+    // 2. 浏览光标移到工具块上提示“Enter 展开工具”，按 Enter 展开，且不可按 y 复制。
+    comment_browse(app, "⠋ act · 3 行");
+    let screen = draw_screen(app);
+    assert!(
+        dock_title_of(&screen).contains("Enter 展开工具"),
+        "{screen}"
+    );
+    app.apply_action(KeyAction::Insert('y'));
+    assert!(app.copy_request.is_none(), "工具块不得触发 y 复制");
+    app.apply_action(KeyAction::Submit);
+    let screen = draw_screen(app);
+    assert!(
+        dock_title_of(&screen).contains("Enter 折叠工具"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("▾ ⠋ act · 3 行 · 运行中")
+            && screen.contains("┌ starlark")
+            && screen.contains(r#"print("hits:", r.code)"#)
+            && screen.contains("┌ 参数")
+            && screen.contains(r#""cwd": "lattice""#),
+        "展开运行中 act 应展示完整 Starlark 脚本与子调用格式化参数：{screen}"
+    );
+
+    // 3. 工具完成落盘后沿用同一 InvocationId/BlockId，自动保持展开并呈现输出与返回值。
+    app.apply_view(LocalUpdate::Head(head(2, Some(id), false)));
+    app.apply_view(entry_update(make_act_step(true, false)));
+    let screen = draw_screen(app);
+    assert!(
+        screen.contains("▾ ✓ act · 3 行 · 45 B")
+            && screen.contains("┌ 输出")
+            && screen.contains("│ hits: 2")
+            && screen.contains("┌ 返回值")
+            && screen.contains(r#""matched": 2"#),
+        "完成后应保持展开并显示 act 的输出与返回值：{screen}"
+    );
+
+    // 4. 在工具块上按 Space 原地折叠，状态行切回“Enter 展开工具”。
+    app.apply_action(KeyAction::Insert(' '));
+    let screen = draw_screen(app);
+    assert!(
+        !screen.contains("┌ starlark")
+            && !screen.contains("┌ 输出")
+            && dock_title_of(&screen).contains("Enter 展开工具"),
+        "Space 应折叠当前工具块：{screen}"
+    );
+
+    // 5. Ctrl+T 全局展开与折叠工具详情；评论编辑中不响应 Ctrl+T。
+    app.apply_action(KeyAction::Clear);
+    app.apply_action(KeyAction::ToggleTools);
+    let screen = draw_screen(app);
+    assert!(
+        screen.contains("┌ starlark") && screen.contains("┌ 输出"),
+        "Ctrl+T 应全局展开工具详情：{screen}"
+    );
+    comment_browse(app, "测试已完成。");
+    app.apply_action(KeyAction::Submit);
+    assert!(app.drafts.is_editing());
+    app.apply_action(KeyAction::ToggleTools);
+    assert!(app.tool_expanded, "评论编辑期间 Ctrl+T 不应切换工具展开态");
+    app.apply_action(KeyAction::Clear);
+
+    // 6. OutputTooLarge 展开时明确提示结果超限字节数。
+    app.apply_view(entry_update(make_act_step(true, true)));
+    let screen = draw_screen(app);
+    assert!(
+        screen.contains("结果内容超过保存上限（131072 B），原文未保存"),
+        "超限结果展开时应说明原因与字节数：{screen}"
+    );
+
+    app.apply_action(KeyAction::ToggleTools);
+    let screen = draw_screen(app);
+    assert!(
+        !app.tool_expanded && !screen.contains("┌ starlark"),
+        "再次 Ctrl+T 应全局折叠工具详情：{screen}"
+    );
 }

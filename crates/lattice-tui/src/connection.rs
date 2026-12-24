@@ -6,7 +6,8 @@
 //! 不调度请求、订阅或退出交接。
 
 use crate::app::Status;
-use crate::clipboard::{Backend, ClipboardError};
+use crate::clipboard::{Backend, ClipboardError, CopyError};
+use crate::editor::EditorError;
 use lattice_local::{
     CancelStatus, ConnectionStatus, DetachReport, LocalError, NoticeLevel, PublicTurnOutcome,
     SubmissionResult, TurnId, TurnSummary,
@@ -83,7 +84,7 @@ fn not_submitted_notice(turn_id: TurnId) -> String {
     format!("提交在发出前取消：turn {turn_id}；这次提交没有发出")
 }
 
-/// 对话记录中的 TurnId 与 statusline 的 session 一样只写前 8 个字符；需要按 TurnId 找回的提示写完整值。
+/// 对话记录中的 TurnId 与 Dock 标题线上的 session 一样只写前 8 个字符；需要按 TurnId 找回的提示写完整值。
 fn short_turn(turn_id: TurnId) -> String {
     turn_id.to_string().chars().take(8).collect()
 }
@@ -186,6 +187,65 @@ pub(crate) fn clipboard_failed_status(error: &ClipboardError) -> Status {
 
 pub(crate) fn clipboard_stage_failed_status(error: &anyhow::Error) -> Status {
     status(NoticeLevel::Error, format!("无法暂存剪贴板图片：{error}"))
+}
+
+pub(crate) fn clipboard_copy_failed_status(error: &CopyError) -> Status {
+    match error {
+        CopyError::Missing(Backend::Wayland) => status(
+            NoticeLevel::Error,
+            "错误：文本超过 1 MiB 且未找到 `wl-copy`，剪贴板保持原样\n请安装 `wl-clipboard`".into(),
+        ),
+        CopyError::Missing(Backend::X11) => status(
+            NoticeLevel::Error,
+            "错误：文本超过 1 MiB 且未找到 `xclip`，剪贴板保持原样\n请安装 `xclip`".into(),
+        ),
+        CopyError::Failed(detail) => status(
+            NoticeLevel::Error,
+            format!(
+                "错误：文本超过 1 MiB 且无法写入系统剪贴板，剪贴板保持原样\n详细信息：{detail}"
+            ),
+        ),
+        CopyError::TooLargeWithoutSession => status(
+            NoticeLevel::Error,
+            "错误：未检测到本地图形会话，无法复制超过 1 MiB 的文本，剪贴板保持原样".into(),
+        ),
+    }
+}
+
+pub(crate) fn editor_failed_status(error: &EditorError) -> Status {
+    match error {
+        EditorError::InvalidCommand => status(
+            NoticeLevel::Warn,
+            "警告：无法解析外部编辑器命令，输入保持原样\n请检查环境变量 `VISUAL` 或 `EDITOR`"
+                .into(),
+        ),
+        EditorError::MissingProgram {
+            program,
+            variable: Some(variable),
+        } => status(
+            NoticeLevel::Warn,
+            format!(
+                "警告：未找到 `{variable}` 指定的编辑器 `{program}`，输入保持原样\n请安装它，或修改环境变量 `{variable}`"
+            ),
+        ),
+        EditorError::MissingProgram {
+            program,
+            variable: None,
+        } => status(
+            NoticeLevel::Warn,
+            format!(
+                "警告：未找到外部编辑器 `{program}`，输入保持原样\n请安装对应编辑器，或设置环境变量 `VISUAL` 或 `EDITOR`"
+            ),
+        ),
+        EditorError::Aborted => status(
+            NoticeLevel::Warn,
+            "警告：外部编辑器未正常退出，输入保持原样".into(),
+        ),
+        EditorError::Io(detail) => status(
+            NoticeLevel::Error,
+            format!("错误：无法运行外部编辑器，输入保持原样\n详细信息：{detail}"),
+        ),
+    }
 }
 
 /// 提交前本地预检未通过，请求尚未发出。

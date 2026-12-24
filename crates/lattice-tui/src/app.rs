@@ -3,18 +3,20 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::TuiOptions;
 use crate::blocks::{BlockId, BlockList, IdentifiedBlock};
-use crate::clipboard::{ClipboardError, Content, Staging};
+use crate::clipboard::{ClipboardError, Content, CopyError, CopyOutcome, Staging};
 use crate::connection::{
-    KeptInput, Viewed, cancellation_status, clipboard_failed_status, clipboard_stage_failed_status,
-    configure_failed_status, detach_lines, effort_changed_status, execution_diagnostic_status,
-    handoff_status, model_query_failed_status, model_query_notice, not_accepted_status,
-    not_submitted_status, observation_lost_status, older_turns_unavailable_status,
-    orphaned_turn_status, paste_image_failed_status, preflight_failed_status, recovered_status,
-    rejected_status, submission_unknown_status,
+    KeptInput, Viewed, cancellation_status, clipboard_copy_failed_status, clipboard_failed_status,
+    clipboard_stage_failed_status, configure_failed_status, detach_lines, editor_failed_status,
+    effort_changed_status, execution_diagnostic_status, handoff_status, model_query_failed_status,
+    model_query_notice, not_accepted_status, not_submitted_status, observation_lost_status,
+    older_turns_unavailable_status, orphaned_turn_status, paste_image_failed_status,
+    preflight_failed_status, recovered_status, rejected_status, submission_unknown_status,
 };
 use crate::input::{
     CTRL_C_WINDOW, History, ImageSource, InputBuffer, KeyAction, PendingImage, resolve_key,
@@ -29,6 +31,7 @@ use crossterm::event::{
     KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use lattice_local::{
     CancelStatus, Channel, ConfigureReply, ConfigureRequest, ConfigureSession, ConnectionStatus,
@@ -40,9 +43,11 @@ use lattice_local::{
 use lattice_local::{Effort, ModelCandidateQuery, ModelRef, UsageSummary};
 #[cfg(test)]
 use lattice_local::{ModelId, ProviderId};
+use signal_hook::consts::SIGINT;
 use tokio::time::Instant;
 
 const FRAME: Duration = Duration::from_millis(33);
+const SPINNER_INTERVAL: Duration = Duration::from_millis(120);
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Block {
@@ -65,6 +70,11 @@ pub(crate) enum Block {
     User(String),
     /// `tui/comment` 通道内自包含评论列表，原地渲染评论卡片。
     SentComments(Vec<crate::comment::SentComment>),
+    /// 模型推理过程：`live` 为真时属于尚未输出正文的流式预览，否则为可折叠的持久思考块。
+    Reasoning {
+        text: String,
+        live: bool,
+    },
     HistoryAssistant(crate::comment::HistoryText),
     /// 生成中的文字，或由相邻多段拼成、不能评论的回复正文。
     Assistant(String),
@@ -73,16 +83,27 @@ pub(crate) enum Block {
         name: String,
         /// 调用参数的单行 JSON；只有结果、找不到调用时为空。
         arguments: String,
+        /// 解析后的调用参数 JSON，供 `act` 摘要与展开详情使用。
+        arguments_value: Option<serde_json::Value>,
         state: ToolState,
+        /// 成功结果的载荷或超限信息，供展开详情使用。
+        output: Option<ToolOutput>,
         subcalls: Vec<Subcall>,
     },
     Status(Status),
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ToolOutput {
+    Json(serde_json::Value),
+    OutputTooLarge { byte_length: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Subcall {
     pub(crate) name: String,
     pub(crate) arguments: String,
+    pub(crate) arguments_bytes: u64,
     pub(crate) state: ToolState,
     pub(crate) changes: Vec<(String, String)>,
     pub(crate) incomplete: Option<lattice_local::IncompleteReason>,
@@ -124,6 +145,8 @@ pub(crate) enum Activity {
     Ready,
     /// 执行中，当前尝试还没有生成中的文字。
     Waiting,
+    /// 当前尝试正在流式输出推理过程，尚未输出正文。
+    Thinking,
     Generating,
     /// 当前 Step 有停在 `Registered` 或 `Started` 的槽位。
     Calling,
@@ -187,6 +210,7 @@ pub(crate) struct App {
     pub(crate) focus: Focus,
     pub(crate) dock: DockState,
     pub(crate) input: InputBuffer,
+    pub(crate) completion: crate::completion::CompletionState,
     pub(crate) drafts: crate::drafts::Drafts,
     pub(crate) history: History,
     pub(crate) viewport: Viewport,
@@ -195,6 +219,16 @@ pub(crate) struct App {
     running_since: Option<Instant>,
     /// statusline 显示的已运行秒数，由应用循环每帧按 `running_since` 更新。
     pub(crate) elapsed_secs: Option<u64>,
+    /// 运行期间累计的动画帧，指示符按周期取用。空闲或离线时归零。
+    pub(crate) spinner_frame: usize,
+    /// 全局思考过程展开开关（`Ctrl+O` 切换）；默认折叠。
+    pub(crate) reasoning_expanded: bool,
+    /// 单个思考块的局部展开覆盖，切换全局开关或路径替换时清空。
+    pub(crate) reasoning_overrides: HashMap<BlockId, bool>,
+    /// 全局工具详情展开开关（`Ctrl+T` 切换）；默认折叠。
+    pub(crate) tool_expanded: bool,
+    /// 单个工具块的局部展开覆盖，切换全局开关或路径替换时清空。
+    pub(crate) tool_overrides: HashMap<BlockId, bool>,
     pub(crate) connected: bool,
     query_generation: u64,
     model_query: Option<ModelQuery>,
@@ -208,6 +242,9 @@ pub(crate) struct App {
     pub(crate) view_wanted: bool,
     pub(crate) older_request: Option<OlderRequest>,
     clipboard_request: bool,
+    pub(crate) copy_request: Option<crate::view::CopySelection>,
+    pub(crate) copy_notice: Option<(&'static str, Instant)>,
+    pub(crate) editor_request: Option<crate::editor::PreparedEdit>,
     staging: Option<Staging>,
     cancelling: bool,
     /// 启动会话头的初始位点：首条视图确认前作为 `expected_position` 基线，不随 `apply_configure` 改变。
@@ -270,7 +307,7 @@ pub(crate) struct App {
     pub(crate) last_ctrl_c: Option<Instant>,
     /// 有评论草稿时第一次 `/quit` 或 Ctrl+D 的时刻；两秒内再次执行才退出。
     pub(crate) last_quit: Option<Instant>,
-    /// 按 Enter 被挡下后，输入区标题线右端提示的原因；挡下的条件解除时清空。
+    /// 按 Enter 被挡下后，statusline 上输入区提示的原因；挡下的条件解除时清空。
     pub(crate) submit_blocked: Option<SubmitBlock>,
     pub(crate) should_quit: bool,
     pub(crate) term_width: u16,
@@ -304,18 +341,27 @@ impl App {
             focus: Focus::Dock,
             dock: DockState::default(),
             input: InputBuffer::new(),
+            completion: Default::default(),
             drafts: Default::default(),
             history: History::load(session_dir),
             viewport: Viewport::new(),
             phase: TurnPhase::Idle,
             running_since: None,
             elapsed_secs: None,
+            spinner_frame: 0,
+            reasoning_expanded: false,
+            reasoning_overrides: HashMap::new(),
+            tool_expanded: false,
+            tool_overrides: HashMap::new(),
             connected: true,
             turn_usage: None,
             context_tokens: None,
             cancel_requested: None,
             older_request: None,
             clipboard_request: false,
+            copy_request: None,
+            copy_notice: None,
+            editor_request: None,
             staging: None,
             cancelling: false,
             initial_position: initial_head.position,
@@ -361,11 +407,19 @@ impl App {
 
     /// 保留键先执行；其余动作交给 Dock 栈顶解释，模块不接触 LocalTurn。
     pub(crate) fn apply_action(&mut self, action: KeyAction) -> Option<TurnRequest> {
+        if !matches!(action, KeyAction::Ignored) {
+            self.copy_notice = None;
+        }
         let width = self.term_width;
         let transcript = self.prepare_transcript();
         let lines = &transcript.lines;
         match action {
-            KeyAction::ScrollPageUp | KeyAction::ScrollPageDown | KeyAction::ScrollToBottom => {
+            KeyAction::ScrollPageUp
+            | KeyAction::ScrollPageDown
+            | KeyAction::ScrollHalfPageUp
+            | KeyAction::ScrollHalfPageDown
+            | KeyAction::ScrollToTop
+            | KeyAction::ScrollToBottom => {
                 let height = self.transcript_height(lines.len());
                 if width == 0 || height == 0 {
                     if !self.drafts.is_editing() {
@@ -378,7 +432,18 @@ impl App {
                         self.viewport.page_up(height);
                         self.request_older_at_top();
                     }
+                    KeyAction::ScrollHalfPageUp => {
+                        self.viewport.half_page_up(height);
+                        self.request_older_at_top();
+                    }
                     KeyAction::ScrollPageDown => self.viewport.page_down(lines.len(), height),
+                    KeyAction::ScrollHalfPageDown => {
+                        self.viewport.half_page_down(lines.len(), height);
+                    }
+                    KeyAction::ScrollToTop => {
+                        self.viewport.to_top(lines.len(), height);
+                        self.request_older_at_top();
+                    }
                     _ => self.viewport.to_bottom(lines.len(), height),
                 }
                 if let Focus::Transcript(cursor) = &mut self.focus {
@@ -391,11 +456,33 @@ impl App {
                     }
                 }
             }
+            KeyAction::CopyLatestReply if !self.drafts.is_editing() => {
+                if let Some(selection) = self.latest_reply_copy() {
+                    self.copy_request = Some(selection);
+                }
+            }
+            KeyAction::ToggleReasoning if !self.drafts.is_editing() => {
+                self.toggle_all_reasoning();
+                let _ = self.prepare_transcript();
+            }
+            KeyAction::ToggleTools if !self.drafts.is_editing() => {
+                self.toggle_all_tools();
+                let _ = self.prepare_transcript();
+            }
             KeyAction::CancelOrClear => self.cancel_or_clear(),
             KeyAction::Quit => self.request_quit(Instant::now()),
             KeyAction::ForceQuit => self.should_quit = true,
             action if self.drafts.is_editing() => {
                 match action {
+                    KeyAction::Submit if self.drafts.backslash_newline() => {}
+                    KeyAction::ExternalEdit => {
+                        if let Some(buf) = self.drafts.current_editor() {
+                            self.editor_request = Some(crate::editor::PreparedEdit::prepare(
+                                crate::editor::EditorTarget::Comment,
+                                buf,
+                            ));
+                        }
+                    }
                     KeyAction::Submit | KeyAction::Clear => {
                         if let Some(finished) =
                             self.drafts.finish_edit(matches!(action, KeyAction::Submit))
@@ -413,6 +500,15 @@ impl App {
             action if matches!(self.focus, Focus::Transcript(_)) => match action {
                 KeyAction::Submit => {
                     if let Focus::Transcript(cursor) = self.focus {
+                        if self.toggle_reasoning_block(cursor.block.id)
+                            || self.toggle_tool_block(cursor.block.id)
+                        {
+                            let _ = self.prepare_transcript();
+                            if let Focus::Transcript(cursor) = self.focus {
+                                self.viewport.reveal(cursor.row);
+                            }
+                            return None;
+                        }
                         match transcript.comment_navigation(cursor) {
                             Some(crate::view::CommentNavigation::Compose(anchor)) => {
                                 let id = self.blocks.allocate_id();
@@ -439,16 +535,126 @@ impl App {
                         self.focus_after_draft_change(&anchor, None);
                     }
                 }
-                // 对话记录中的可打印字符与粘贴被忽略，焦点不动，避免误输入。
+                KeyAction::Insert('y') => {
+                    if let Focus::Transcript(cursor) = self.focus
+                        && let Some(selection) = transcript.copy_at(cursor, self, false)
+                    {
+                        self.copy_request = Some(selection);
+                    }
+                }
+                KeyAction::Insert('Y') => {
+                    if let Focus::Transcript(cursor) = self.focus
+                        && let Some(selection) = transcript.copy_at(cursor, self, true)
+                    {
+                        self.copy_request = Some(selection);
+                    }
+                }
+                KeyAction::DeleteToLineStart => {
+                    let height = self.transcript_height(lines.len());
+                    if let Focus::Transcript(cursor) = &mut self.focus
+                        && height > 0
+                    {
+                        let step = (height / 2).max(1);
+                        let screen_offset = cursor.row.saturating_sub(self.viewport.scroll());
+                        cursor.row = cursor.row.saturating_sub(step);
+                        self.viewport
+                            .keep_screen_row(cursor.row, screen_offset.min(cursor.row));
+                        self.viewport.pause();
+                        cursor.reanchor(&transcript);
+                        self.request_older_at_top();
+                    }
+                }
+                KeyAction::DeleteForward => {
+                    let height = self.transcript_height(lines.len());
+                    if let Focus::Transcript(cursor) = &mut self.focus
+                        && height > 0
+                    {
+                        let step = (height / 2).max(1);
+                        let screen_offset = cursor.row.saturating_sub(self.viewport.scroll());
+                        cursor.row = cursor
+                            .row
+                            .saturating_add(step)
+                            .min(lines.len().saturating_sub(1));
+                        self.viewport.keep_screen_row(cursor.row, screen_offset);
+                        self.viewport.pause();
+                        cursor.reanchor(&transcript);
+                    }
+                }
+                KeyAction::Insert('g') => {
+                    if let Focus::Transcript(cursor) = &mut self.focus {
+                        cursor.row = 0;
+                        cursor.desired_col = 0;
+                        cursor.reanchor(&transcript);
+                        self.viewport.reveal(0);
+                        self.request_older_at_top();
+                    }
+                }
+                KeyAction::Insert('G') => {
+                    if let Focus::Transcript(cursor) = &mut self.focus {
+                        cursor.row = lines.len().saturating_sub(1);
+                        cursor.desired_col = 0;
+                        cursor.reanchor(&transcript);
+                        self.viewport.reveal(cursor.row);
+                    }
+                }
+                KeyAction::Insert('[' | '{') => {
+                    if let Focus::Transcript(cursor) = &mut self.focus {
+                        cursor.row = transcript.prev_jump_row(cursor.row);
+                        cursor.desired_col = 0;
+                        cursor.reanchor(&transcript);
+                        self.viewport.reveal(cursor.row);
+                        self.request_older_at_top();
+                    }
+                }
+                KeyAction::Insert(']' | '}') => {
+                    if let Focus::Transcript(cursor) = &mut self.focus {
+                        cursor.row = transcript.next_jump_row(cursor.row);
+                        cursor.desired_col = 0;
+                        cursor.reanchor(&transcript);
+                        self.viewport.reveal(cursor.row);
+                    }
+                }
+                KeyAction::Insert(ch @ ('j' | 'k' | 'h' | 'l' | '0' | '^' | '$')) => {
+                    if let Focus::Transcript(cursor) = &mut self.focus {
+                        let mapped = match ch {
+                            'j' => KeyAction::Down,
+                            'k' => KeyAction::Up,
+                            'h' => KeyAction::Left,
+                            'l' => KeyAction::Right,
+                            '0' | '^' => KeyAction::Home,
+                            _ => KeyAction::End,
+                        };
+                        cursor.move_in(&mapped, lines, width);
+                        cursor.reanchor(&transcript);
+                        self.viewport.reveal(cursor.row);
+                        if ch == 'k' {
+                            self.request_older_at_top();
+                        }
+                    }
+                }
+                KeyAction::Insert(' ') => {
+                    if let Focus::Transcript(cursor) = self.focus
+                        && (self.toggle_reasoning_block(cursor.block.id)
+                            || self.toggle_tool_block(cursor.block.id))
+                    {
+                        let _ = self.prepare_transcript();
+                        if let Focus::Transcript(cursor) = self.focus {
+                            self.viewport.reveal(cursor.row);
+                        }
+                    }
+                }
+                // 对话记录中的其余可打印字符与粘贴被忽略，焦点不动，避免误输入。
                 KeyAction::Insert(_) | KeyAction::ModifiedSpace | KeyAction::Paste(_) => {}
                 action @ (KeyAction::Up
                 | KeyAction::Down
+                | KeyAction::BrowseUp
+                | KeyAction::BrowseDown
                 | KeyAction::Left
                 | KeyAction::Right
                 | KeyAction::Home
                 | KeyAction::End) => {
                     if let Focus::Transcript(cursor) = &mut self.focus {
-                        if matches!(action, KeyAction::Down)
+                        if matches!(action, KeyAction::Down | KeyAction::BrowseDown)
                             && cursor.row >= lines.len().saturating_sub(1)
                         {
                             self.focus_input(lines.len());
@@ -456,7 +662,7 @@ impl App {
                             cursor.move_in(&action, lines, width);
                             cursor.reanchor(&transcript);
                             self.viewport.reveal(cursor.row);
-                            if matches!(action, KeyAction::Up) {
+                            if matches!(action, KeyAction::Up | KeyAction::BrowseUp) {
                                 self.request_older_at_top();
                             }
                         }
@@ -465,14 +671,43 @@ impl App {
                 _ => {}
             },
             action => match Dock::new(self).route(action) {
-                DockIntent::Submit => return self.submit(),
+                DockIntent::Submit => {
+                    if self.input.backslash_newline() {
+                        self.history.reset();
+                        self.sync_completion();
+                        return None;
+                    }
+                    if let Some(outcome) = self
+                        .completion
+                        .accept(&mut self.input, crate::completion::AcceptMode::Submit)
+                    {
+                        match outcome {
+                            crate::completion::AcceptOutcome::RunBuiltin(cmd) => {
+                                self.apply_builtin(cmd);
+                                self.history.push(cmd);
+                                self.input.clear();
+                            }
+                            crate::completion::AcceptOutcome::Completed => {
+                                self.history.reset();
+                            }
+                        }
+                        self.sync_completion();
+                        return None;
+                    }
+                    let submitted = self.submit();
+                    self.sync_completion();
+                    return submitted;
+                }
                 DockIntent::ReleaseStatus => self.dock.release(),
                 DockIntent::ReleaseThen(action) => {
                     self.dock.release();
                     return self.apply_action(action);
                 }
                 DockIntent::ClosePanel => self.dock.close_panel(),
-                DockIntent::EditPanel(action) => self.dock.edit_panel(action),
+                DockIntent::EditPanel(action) => {
+                    let visible_rows = Dock::new(self).module_rows(width, lines.len());
+                    self.dock.edit_panel(action, width, visible_rows);
+                }
                 DockIntent::Choose(choice) => {
                     let (model, effort) = match choice {
                         PanelChoice::Model(model) => {
@@ -492,46 +727,128 @@ impl App {
                 }
                 DockIntent::None => {}
                 DockIntent::Edit(action) => match action {
-                    KeyAction::Clear => self.input.clear(),
-                    KeyAction::Up | KeyAction::Down => {
-                        let (row, col) = crate::view::input_cursor(&self.input, width);
-                        if matches!(action, KeyAction::Up)
-                            && row == 0
-                            && width > 0
-                            && self.transcript_height(lines.len()) > 0
-                            && let Some(cursor) =
-                                transcript.cursor(transcript.lines.len().saturating_sub(1), col)
+                    KeyAction::Clear => {
+                        if !self.completion.dismiss(&self.input) {
+                            self.input.clear();
+                            self.history.reset();
+                            self.sync_completion();
+                        }
+                    }
+                    KeyAction::Complete => {
+                        if let Some(outcome) = self
+                            .completion
+                            .accept(&mut self.input, crate::completion::AcceptMode::Tab)
+                        {
+                            match outcome {
+                                crate::completion::AcceptOutcome::RunBuiltin(cmd) => {
+                                    self.apply_builtin(cmd);
+                                    self.history.push(cmd);
+                                    self.input.clear();
+                                }
+                                crate::completion::AcceptOutcome::Completed => {
+                                    self.history.reset();
+                                }
+                            }
+                            self.sync_completion();
+                        }
+                    }
+                    KeyAction::BrowseUp => {
+                        let (_, col) = crate::view::input_cursor(
+                            &self.input,
+                            crate::view::input_text_width(width),
+                        );
+                        let col = col + usize::from(crate::view::INPUT_INDENT);
+                        let visible_h = self.transcript_height(lines.len());
+                        let target_row = self
+                            .viewport
+                            .scroll()
+                            .saturating_add(visible_h)
+                            .min(lines.len())
+                            .saturating_sub(1);
+                        if width > 0
+                            && visible_h > 0
+                            && let Some(cursor) = transcript.cursor(target_row, col)
                         {
                             self.viewport.pause();
                             self.viewport.reveal(cursor.row);
                             self.focus = Focus::Transcript(cursor);
-                        } else {
-                            crate::view::move_input_vertical(
-                                &mut self.input,
-                                width,
-                                matches!(action, KeyAction::Down),
+                        }
+                    }
+                    KeyAction::Up => {
+                        if !self.completion.move_up(&self.input) {
+                            let (row, _) = crate::view::input_cursor(
+                                &self.input,
+                                crate::view::input_text_width(width),
                             );
+                            if row == 0 {
+                                self.history.step_prev(&mut self.input);
+                                self.completion.suppress_for(&self.input);
+                            } else {
+                                crate::view::move_input_vertical(
+                                    &mut self.input,
+                                    crate::view::input_text_width(width),
+                                    false,
+                                );
+                                self.sync_completion();
+                            }
                         }
                     }
-                    KeyAction::HistoryPrev | KeyAction::HistoryNext => {
-                        let entry = if matches!(action, KeyAction::HistoryPrev) {
-                            self.history.prev()
-                        } else {
-                            self.history.next()
-                        };
-                        if let Some(entry) = entry {
-                            self.input.set_text(entry);
+                    KeyAction::Down => {
+                        if !self.completion.move_down(&self.input) {
+                            let (visual, row, _) = crate::view::input_visual(
+                                &self.input,
+                                crate::view::input_text_width(width),
+                            );
+                            if row.saturating_add(1) >= visual.len() {
+                                self.history.step_next(&mut self.input);
+                                self.completion.suppress_for(&self.input);
+                            } else {
+                                crate::view::move_input_vertical(
+                                    &mut self.input,
+                                    crate::view::input_text_width(width),
+                                    true,
+                                );
+                                self.sync_completion();
+                            }
                         }
                     }
-                    KeyAction::Paste(raw) => {
-                        if let Err(error) = self.input.paste(&raw) {
-                            self.push_status(paste_image_failed_status(&error));
+                    KeyAction::HistoryPrev => {
+                        if !self.completion.move_up(&self.input) {
+                            self.history.step_prev(&mut self.input);
+                            self.completion.suppress_for(&self.input);
                         }
                     }
+                    KeyAction::HistoryNext => {
+                        if !self.completion.move_down(&self.input) {
+                            self.history.step_next(&mut self.input);
+                            self.completion.suppress_for(&self.input);
+                        }
+                    }
+                    KeyAction::Paste(raw) => match self.input.paste(&raw) {
+                        Ok(()) => {
+                            self.history.reset();
+                            self.sync_completion();
+                        }
+                        Err(error) => self.push_status(paste_image_failed_status(&error)),
+                    },
                     KeyAction::ClipboardPaste => {
                         self.clipboard_request = true;
                     }
-                    action => self.input.edit(&action, width),
+                    KeyAction::ExternalEdit => {
+                        self.editor_request = Some(crate::editor::PreparedEdit::prepare(
+                            crate::editor::EditorTarget::Input,
+                            &self.input,
+                        ));
+                    }
+                    action => {
+                        if self
+                            .input
+                            .edit(&action, crate::view::input_text_width(width))
+                        {
+                            self.history.reset();
+                        }
+                        self.sync_completion();
+                    }
                 },
             },
         }
@@ -598,7 +915,7 @@ impl App {
         match input {
             "/quit" | "/exit" | "/q" => { self.request_quit(Instant::now()); true }
             "/reconnect" => { self.view_wanted = true; true }
-            "/help" | "/?" => { self.dock.open_panel(Panel::Help(help_lines(self.kitty_keyboard))); true }
+            "/help" | "/?" => { self.dock.open_panel(Panel::help(help_lines(self.kitty_keyboard))); true }
             "/model" => { self.query_generation += 1; self.dock.open_panel(Panel::models(self.query_generation, self.current_target().map(|target| target.to_string()))); self.model_query = self.dock.query(); true }
             "/effort" => { self.query_generation += 1; self.dock.open_panel(Panel::efforts(self.query_generation, self.current_target(), self.current_effort())); self.model_query = self.dock.query(); true }
             _ => false,
@@ -760,6 +1077,7 @@ impl App {
 
     fn connection_lost(&mut self, cause: &ConnectionStatus) {
         self.connected = false;
+        self.spinner_frame = 0;
         for block in self.blocks.iter_mut() {
             if let Block::Tool {
                 state, subcalls, ..
@@ -1002,6 +1320,7 @@ impl App {
             self.cancelling = false;
             self.running_since = None;
             self.elapsed_secs = None;
+            self.spinner_frame = 0;
         } else if self.running_since.is_none() {
             self.running_since = Some(Instant::now());
             self.elapsed_secs = Some(0);
@@ -1061,19 +1380,108 @@ impl App {
                 .any(|attempt| attempt.retry_delay_ms.is_some())
         {
             Activity::Retrying
+        } else if self
+            .texts
+            .get(&node)
+            .is_some_and(|generating| !generating.reasoning.trim().is_empty())
+        {
+            Activity::Thinking
         } else {
             Activity::Waiting
         }
     }
 
-    /// 应用循环每帧调用：显示的秒数变化时返回 true，以便重绘；空闲时不触发重绘。
+    /// 只为可见的秒数变化重绘。离线期间保留起点，重连后按实际经过的时间刷新。
     pub(crate) fn tick_elapsed(&mut self, now: Instant) -> bool {
+        if !self.connected {
+            return false;
+        }
         let secs = self
             .running_since
             .map(|since| now.saturating_duration_since(since).as_secs());
         let changed = secs != self.elapsed_secs;
         self.elapsed_secs = secs;
         changed
+    }
+
+    /// 应用循环每帧调用：运行中且在线时按 120ms 节流推进动态指示帧，仅帧号变化时返回 true；
+    /// 空闲或离线时归零且不触发重绘。
+    pub(crate) fn tick_spinner(&mut self, now: Instant) -> bool {
+        let frame = if self.connected {
+            self.running_since
+                .map(|since| {
+                    let elapsed = now.saturating_duration_since(since);
+                    (elapsed.as_millis() / SPINNER_INTERVAL.as_millis()) as usize
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let changed = frame != self.spinner_frame;
+        self.spinner_frame = frame;
+        changed
+    }
+
+    pub(crate) fn is_reasoning_expanded(&self, id: BlockId) -> bool {
+        self.reasoning_overrides
+            .get(&id)
+            .copied()
+            .unwrap_or(self.reasoning_expanded)
+    }
+
+    pub(crate) fn reasoning_block_state(&self, id: BlockId) -> Option<bool> {
+        self.blocks
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| match &entry.block {
+                Block::Reasoning { .. } => Some(self.is_reasoning_expanded(id)),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn toggle_all_reasoning(&mut self) {
+        self.reasoning_expanded = !self.reasoning_expanded;
+        self.reasoning_overrides.clear();
+    }
+
+    pub(crate) fn toggle_reasoning_block(&mut self, id: BlockId) -> bool {
+        let Some(expanded) = self.reasoning_block_state(id) else {
+            return false;
+        };
+        self.reasoning_overrides.insert(id, !expanded);
+        true
+    }
+
+    pub(crate) fn is_tool_expanded(&self, id: BlockId) -> bool {
+        self.tool_overrides
+            .get(&id)
+            .copied()
+            .unwrap_or(self.tool_expanded)
+    }
+
+    pub(crate) fn tool_block_state(&self, id: BlockId) -> Option<bool> {
+        self.blocks
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| match &entry.block {
+                Block::Tool { .. } => Some(self.is_tool_expanded(id)),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn toggle_all_tools(&mut self) {
+        self.tool_expanded = !self.tool_expanded;
+        self.tool_overrides.clear();
+    }
+
+    pub(crate) fn toggle_tool_block(&mut self, id: BlockId) -> bool {
+        let Some(expanded) = self.tool_block_state(id) else {
+            return false;
+        };
+        self.tool_overrides.insert(id, !expanded);
+        true
     }
 
     fn cancel_target(&self) -> Option<CancelTarget> {
@@ -1093,6 +1501,8 @@ impl App {
         self.entries.clear();
         self.texts.clear();
         self.ended.clear();
+        self.reasoning_overrides.clear();
+        self.tool_overrides.clear();
         let mut remove = vec![false; self.blocks.len()];
         let mut index = 0;
         while index < self.blocks.len() {
@@ -1175,7 +1585,7 @@ impl App {
         })
     }
 
-    /// 两种退出提示（Ctrl+C 与有草稿时的退出确认）共用两秒窗口，过期即清除并要求重绘。
+    /// 两种退出提示与复制回执提示共用两秒窗口，过期即清除并要求重绘。
     fn expire_exit_notices(&mut self, now: Instant) -> bool {
         let mut expired = false;
         for last in [&mut self.last_ctrl_c, &mut self.last_quit] {
@@ -1184,7 +1594,43 @@ impl App {
                 expired = true;
             }
         }
+        if self
+            .copy_notice
+            .is_some_and(|(_, then)| now.duration_since(then) > CTRL_C_WINDOW)
+        {
+            self.copy_notice = None;
+            expired = true;
+        }
         expired
+    }
+
+    pub(crate) fn latest_reply_copy(&self) -> Option<crate::view::CopySelection> {
+        for entry in self.blocks.entries.iter().rev() {
+            if let Block::HistoryAssistant(reply) = &entry.block
+                && self.turn_closed(reply.fragment.turn)
+            {
+                let clean = reply.text.trim_end_matches(['\r', '\n']);
+                if !clean.is_empty() {
+                    return Some(crate::view::CopySelection {
+                        kind: crate::view::CopyKind::Reply,
+                        text: clean.to_owned(),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn apply_copy_result(
+        &mut self,
+        kind: crate::view::CopyKind,
+        result: &Result<CopyOutcome, CopyError>,
+        now: Instant,
+    ) {
+        match result {
+            Ok(outcome) => self.copy_notice = Some((kind.success_label(outcome), now)),
+            Err(error) => self.push_status(clipboard_copy_failed_status(error)),
+        }
     }
 
     /// 现在按 Enter 是否会被挡下：这一轮仍在执行时优先报告执行中。
@@ -1437,6 +1883,8 @@ impl App {
             self.phase = TurnPhase::Cancelling;
         } else if self.dock.shows_input() {
             self.input.clear();
+            self.history.reset();
+            self.sync_completion();
         }
     }
 
@@ -1546,11 +1994,10 @@ impl App {
         }
     }
 
-    /// 与绘制路径使用同一内容宽度及 Dock 高度，statusline 始终占一行；
+    /// 与绘制路径使用同一内容宽度及 Dock 高度；
     /// `rows` 是同一宽度下的对话记录行数，Dock 高度随它变化。
     pub(crate) fn transcript_height(&self, rows: usize) -> usize {
         self.term_height
-            .saturating_sub(1)
             .saturating_sub(Dock::new(self).height(self.term_width, rows)) as usize
     }
 
@@ -1725,6 +2172,7 @@ impl App {
                 }
                 TextSegment::Reasoning { text } => {
                     generating.received = generating.received.saturating_add(text.len());
+                    generating.reasoning.push_str(&text);
                 }
             }
         }
@@ -1955,6 +2403,7 @@ impl App {
                     meta,
                     source: ImageSource::Temp(path),
                 });
+                self.history.reset();
             }
             Err(error) => {
                 self.push_status(clipboard_failed_status(&error));
@@ -1974,6 +2423,40 @@ impl App {
             .as_ref()
             .expect("已创建剪贴板暂存目录")
             .store(meta, bytes)
+    }
+
+    pub(crate) fn apply_external_edit(
+        &mut self,
+        prepared: crate::editor::PreparedEdit,
+        result: Result<String, crate::editor::EditorError>,
+    ) {
+        match result {
+            Ok(edited) => {
+                let target = prepared.target;
+                let rebuilt = prepared.into_buffer(&edited);
+                match target {
+                    crate::editor::EditorTarget::Input => {
+                        self.input = rebuilt;
+                        self.history.reset();
+                        self.sync_completion();
+                    }
+                    crate::editor::EditorTarget::Comment => {
+                        self.drafts.replace_editor_input(rebuilt);
+                        let transcript = self.prepare_transcript();
+                        if let Some((row, _)) = transcript.editor_cursor {
+                            self.viewport.reveal(row);
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                self.push_status(editor_failed_status(&error));
+            }
+        }
+    }
+
+    pub(crate) fn sync_completion(&mut self) {
+        self.completion.sync(&self.input);
     }
 }
 
@@ -2000,6 +2483,115 @@ fn entry_turn(entry: &ConversationEntry) -> Option<TurnId> {
     entry.turn_id()
 }
 
+trait LoopIo {
+    fn next_event(&mut self) -> BoxFuture<'_, Option<std::io::Result<Event>>>;
+    fn draw(&mut self, app: &mut App) -> anyhow::Result<()>;
+    fn copy_text(&mut self, text: String) -> BoxFuture<'static, Result<CopyOutcome, CopyError>>;
+    fn write_osc52(&mut self, sequence: &str);
+    fn begin_editor(
+        &mut self,
+        content: String,
+    ) -> anyhow::Result<BoxFuture<'static, Result<String, crate::editor::EditorError>>>;
+    fn finish_editor(&mut self) -> anyhow::Result<()>;
+}
+
+struct TerminalIo<'a> {
+    terminal: ratatui::DefaultTerminal,
+    events: Option<EventStream>,
+    cleanup: &'a mut TerminalCleanup,
+}
+
+impl<'a> TerminalIo<'a> {
+    fn new(
+        terminal: ratatui::DefaultTerminal,
+        cleanup: &'a mut TerminalCleanup,
+    ) -> std::io::Result<Self> {
+        signal_hook::flag::register_conditional_default(SIGINT, cleanup.active.clone())?;
+        Ok(Self {
+            terminal,
+            events: Some(EventStream::new()),
+            cleanup,
+        })
+    }
+}
+
+fn draw_terminal(
+    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<impl std::io::Write>>,
+    app: &mut App,
+) -> std::io::Result<()> {
+    // 把尺寸变化、差量绘制和光标归位放在同一帧内。忽略同步指令的终端也先隐藏光标。
+    crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+    let draw = crossterm::queue!(terminal.backend_mut(), crossterm::cursor::Hide)
+        .and_then(|()| crate::view::draw(terminal, app));
+    // 写入途中出错也要尝试解除同步，保留最初的错误。
+    let end = crossterm::execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+    draw.and(end)
+}
+
+impl LoopIo for TerminalIo<'_> {
+    fn next_event(&mut self) -> BoxFuture<'_, Option<std::io::Result<Event>>> {
+        async move {
+            match &mut self.events {
+                Some(events) => events.next().await,
+                None => None,
+            }
+        }
+        .boxed()
+    }
+
+    fn draw(&mut self, app: &mut App) -> anyhow::Result<()> {
+        draw_terminal(&mut self.terminal, app)?;
+        Ok(())
+    }
+
+    fn copy_text(&mut self, text: String) -> BoxFuture<'static, Result<CopyOutcome, CopyError>> {
+        crate::clipboard::write_system(text).boxed()
+    }
+
+    fn write_osc52(&mut self, sequence: &str) {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(sequence.as_bytes());
+        let _ = out.flush();
+    }
+
+    fn begin_editor(
+        &mut self,
+        content: String,
+    ) -> anyhow::Result<BoxFuture<'static, Result<String, crate::editor::EditorError>>> {
+        let command = match crate::editor::resolve_env_command() {
+            Ok(command) => command,
+            Err(err) => return Ok(std::future::ready(Err(err)).boxed()),
+        };
+        // 编辑器与 TUI 同在终端的前台进程组：退出 raw 模式后，Ctrl+C 会把 SIGINT 同时发给两者。
+        // 所以先标记终端已交出，再退出 raw 模式。
+        self.cleanup.active.store(false, Ordering::SeqCst);
+        // 先释放 `EventStream` 并排空 crossterm 内部唤醒管道，确保后台读线程已让出终端再拉起编辑器。
+        self.events = None;
+        let _ = crossterm::event::poll(Duration::from_millis(20));
+        let _ = restore_terminal_modes(&mut std::io::stdout(), self.cleanup.kitty);
+        ratatui::restore();
+        Ok(crate::editor::run_command(Path::new("/tmp"), content, command, true).boxed())
+    }
+
+    fn finish_editor(&mut self) -> anyhow::Result<()> {
+        if !self.cleanup.active.load(Ordering::SeqCst) {
+            crossterm::terminal::enable_raw_mode()?;
+            self.cleanup.active.store(true, Ordering::SeqCst);
+            crossterm::execute!(
+                std::io::stdout(),
+                crossterm::terminal::EnterAlternateScreen,
+                crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
+            )?;
+            enable_terminal_modes(&mut std::io::stdout(), self.cleanup.kitty)?;
+            self.terminal =
+                ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
+            self.events = Some(EventStream::new());
+        }
+        Ok(())
+    }
+}
+
 /// 进入 raw 模式后并行接收视图推送与按键；启动不等待条目读取。
 pub(crate) async fn run_app(
     options: TuiOptions,
@@ -2008,12 +2600,12 @@ pub(crate) async fn run_app(
 ) -> anyhow::Result<()> {
     // 终端初始化：建立恢复 guard → 进入 raw → 探测终端能力并选定配色 → 进入备用屏幕 → 开始交互。
     // 之后任何一步失败，guard 都会复原终端。
-    let mut cleanup = TerminalCleanup { kitty: false };
+    let mut cleanup = TerminalCleanup::new(false);
     crossterm::terminal::enable_raw_mode()?;
     // 探测在 crossterm 开始读取事件之前读完全部应答。
     let replies = crate::probe::query();
     crate::theme::select(crate::theme::choose(replies.background));
-    let mut terminal = ratatui::try_init()?;
+    let terminal = ratatui::try_init()?;
     let kitty = replies.kitty_keyboard;
     install_cleanup_panic_hook(kitty);
     cleanup.kitty = kitty;
@@ -2026,11 +2618,9 @@ pub(crate) async fn run_app(
         options.project_root.clone(),
     );
     app.show_banner();
-    let mut exit = run_loop(&options, &mut app, &client, EventStream::new(), |app| {
-        terminal.draw(|f| crate::view::draw(f, app))?;
-        Ok(())
-    })
-    .await;
+    let mut io = TerminalIo::new(terminal, &mut cleanup)?;
+    let mut exit = run_loop(&options, &mut app, &client, &mut io).await;
+    drop(io);
     // 先复原终端，再由共同句柄有界承接既有意图；普通退出不新增取消。
     drop(cleanup);
     if let Some(turn) = exit.turn {
@@ -2053,16 +2643,14 @@ struct LoopExit {
 
 /// 产品接 crossterm/ratatui，测试注入按键并检查同一绘制回调。
 /// 会话视图与本客户端的提交句柄分开持有：内容只取自视图，提交、取消与退出交接经句柄。
-async fn run_loop<E, D>(
+async fn run_loop<I>(
     options: &TuiOptions,
     app: &mut App,
     client: &LocalClient,
-    mut events: E,
-    mut draw: D,
+    io: &mut I,
 ) -> LoopExit
 where
-    E: futures::Stream<Item = std::io::Result<Event>> + Unpin,
-    D: FnMut(&mut App) -> anyhow::Result<()>,
+    I: LoopIo,
 {
     let mut ticker = tokio::time::interval(FRAME);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2075,6 +2663,11 @@ where
     let mut older = FuturesUnordered::new();
     let mut models = FuturesUnordered::new();
     let mut configures = FuturesUnordered::new();
+    let mut copies = FuturesUnordered::new();
+    let mut editor_in_flight: Option<(
+        crate::editor::PreparedEdit,
+        BoxFuture<'static, Result<String, crate::editor::EditorError>>,
+    )> = None;
     let mut dirty = true;
     let result = loop {
         app.refresh_submit_block();
@@ -2143,18 +2736,45 @@ where
         if std::mem::take(&mut app.clipboard_request) {
             let result = crate::clipboard::read_system().await;
             app.apply_clipboard(result);
+            app.sync_completion();
             dirty = true;
+        }
+        if let Some(selection) = app.copy_request.take() {
+            let kind = selection.kind;
+            let fut = io.copy_text(selection.text);
+            copies.push(async move { (kind, fut.await) }.boxed());
+        }
+        if editor_in_flight.is_none()
+            && let Some(prepared) = app.editor_request.take()
+        {
+            let content = prepared.content().to_owned();
+            match io.begin_editor(content) {
+                Ok(fut) => editor_in_flight = Some((prepared, fut)),
+                Err(error) => break Err(error),
+            }
         }
         if app.should_quit {
             break Ok(());
         }
         let mut request = None;
         tokio::select! {
-            event = events.next() => {
+            event = io.next_event(), if editor_in_flight.is_none() => {
                 match event {
                     Some(Ok(event)) => request = handle_input_event(app, event),
                     Some(Err(_)) | None => app.should_quit = true,
                 }
+            }
+            result = async { (&mut editor_in_flight.as_mut().expect("外部编辑器运行中").1).await }, if editor_in_flight.is_some() => {
+                let (prepared, _) = editor_in_flight.take().expect("外部编辑器运行中");
+                if let Err(error) = io.finish_editor() {
+                    break Err(error);
+                }
+                app.apply_external_edit(prepared, result);
+                if let Err(error) = io.draw(app) {
+                    break Err(error);
+                }
+                dirty = false;
+                continue;
             }
             Some(report) = handoffs.next(), if !handoffs.is_empty() => app.apply_handoff(report),
             update = async { turn.as_mut().expect("已有句柄").next().await }, if turn_open => {
@@ -2188,12 +2808,19 @@ where
             Some((request, result)) = older.next(), if !older.is_empty() => app.apply_older(request, result),
             Some((request, result)) = models.next(), if !models.is_empty() => app.apply_models(request, result),
             Some((generation, result)) = configures.next(), if !configures.is_empty() => app.apply_configure(generation, result),
+            Some((kind, result)) = copies.next(), if !copies.is_empty() => {
+                if let Ok(CopyOutcome::Osc52(ref seq)) = result {
+                    io.write_osc52(seq);
+                }
+                app.apply_copy_result(kind, &result, Instant::now());
+            }
             _ = ticker.tick() => {
                 let now = Instant::now();
                 dirty |= app.expire_exit_notices(now);
                 dirty |= app.tick_elapsed(now);
-                if !dirty { continue; }
-                if let Err(error) = draw(app) { break Err(error); }
+                dirty |= app.tick_spinner(now);
+                if !dirty || editor_in_flight.is_some() { continue; }
+                if let Err(error) = io.draw(app) { break Err(error); }
                 dirty = false;
                 continue;
             }
@@ -2239,8 +2866,11 @@ fn handle_input_event(app: &mut App, event: Event) -> Option<TurnRequest> {
 }
 
 fn is_ctrl_c(key: &KeyEvent) -> bool {
-    matches!(key.code, KeyCode::Char('c' | 'C' | '\u{3}'))
-        && (key.modifiers.contains(KeyModifiers::CONTROL) || key.code == KeyCode::Char('\u{3}'))
+    match key.code {
+        KeyCode::Char('\u{3}') => !key.modifiers.contains(KeyModifiers::SHIFT),
+        KeyCode::Char('c' | 'C') => key.modifiers == KeyModifiers::CONTROL,
+        _ => false,
+    }
 }
 
 #[rustfmt::skip]
@@ -2274,9 +2904,13 @@ fn help_lines(kitty: bool) -> Vec<String> {
             "输入",
             vec![
                 (newline, "换行"),
+                ("↑ / ↓", "翻看输入历史"),
+                ("Ctrl+G", "使用外部编辑器编辑"),
                 ("Esc", "清空输入；关闭面板、警告或错误"),
-                ("Ctrl+↑/↓", "输入历史"),
                 ("Ctrl+V", "粘贴剪贴板中的图片或文字"),
+                ("Ctrl+Y", "复制最近一条助手回复"),
+                ("Ctrl+O", "展开或折叠全部思考过程"),
+                ("Ctrl+T", "展开或折叠全部工具详情"),
                 ("Ctrl+C", "取消运行中 Turn；空闲清空输入；两秒内再按退出"),
             ],
         ),
@@ -2284,10 +2918,18 @@ fn help_lines(kitty: bool) -> Vec<String> {
             "浏览与评论",
             vec![
                 (
-                    "↑ / ↓ Esc",
-                    "在输入区首行按 ↑ 进入对话记录；↓ 到末行或 Esc 回到输入区",
+                    "Shift+↑ / Alt+↑",
+                    "从输入区进入对话记录；末行 ↓ 或 Esc 回到输入区",
                 ),
-                ("Enter", "在助手正文上写评论，在草稿上重新编辑"),
+                (
+                    "j / k · Ctrl+U/D",
+                    "逐行移动与半页滚屏；g / G 首尾，[ / ] 按块跳转",
+                ),
+                ("y / Y", "复制光标处的代码块或整段回复"),
+                (
+                    "Enter",
+                    "在助手正文写评论、草稿重编辑，或在思考/工具块展开折叠",
+                ),
                 ("Delete", "删除光标处的评论草稿"),
                 ("PageUp/Down", "翻页"),
                 ("Ctrl+End", "回到底部并恢复跟随"),
@@ -2341,6 +2983,7 @@ fn enable_terminal_modes(writer: &mut impl std::io::Write, kitty: bool) -> std::
 
 fn restore_terminal_modes(writer: &mut impl std::io::Write, kitty: bool) -> std::io::Result<()> {
     // 每项独立尝试；形状恢复失败也不能跳过键盘/粘贴清理。
+    let cursor = crossterm::execute!(writer, crossterm::cursor::Show);
     let shape = crossterm::execute!(writer, crossterm::cursor::SetCursorStyle::DefaultUserShape);
     let paste = crossterm::execute!(writer, DisableBracketedPaste);
     let keyboard = if kitty {
@@ -2348,13 +2991,15 @@ fn restore_terminal_modes(writer: &mut impl std::io::Write, kitty: bool) -> std:
     } else {
         Ok(())
     };
-    shape.and(paste).and(keyboard)
+    cursor.and(shape).and(paste).and(keyboard)
 }
 
 #[rustfmt::skip]
 fn install_cleanup_panic_hook(kitty: bool) {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // 绘制中 panic 时，在交还终端、打印诊断之前解除同步。
+        let _ = crossterm::execute!(std::io::stdout(), EndSynchronizedUpdate);
         let _ = restore_terminal_modes(&mut std::io::stdout(), kitty);
         prev(info);
     }));
@@ -2362,13 +3007,26 @@ fn install_cleanup_panic_hook(kitty: bool) {
 
 struct TerminalCleanup {
     kitty: bool,
+    /// TUI 是否占用终端。交给外部编辑器期间为 false：SIGINT 不结束本进程，退出时也不重复复原终端。
+    active: Arc<AtomicBool>,
+}
+
+impl TerminalCleanup {
+    fn new(kitty: bool) -> Self {
+        Self {
+            kitty,
+            active: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 #[rustfmt::skip]
 impl Drop for TerminalCleanup {
     fn drop(&mut self) {
-        let _ = restore_terminal_modes(&mut std::io::stdout(), self.kitty);
-        ratatui::restore();
+        if self.active.load(Ordering::SeqCst) {
+            let _ = restore_terminal_modes(&mut std::io::stdout(), self.kitty);
+            ratatui::restore();
+        }
     }
 }
 
@@ -2388,12 +3046,108 @@ mod fixtures;
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    #[test]
+    fn streaming_frames_reveal_the_cursor_only_after_positioning() -> std::io::Result<()> {
+        use ratatui::backend::CrosstermBackend;
+        use ratatui::layout::Rect;
+        use ratatui::{Terminal, TerminalOptions, Viewport};
+
+        let mut app = test_app(true);
+        let turn = lattice_local::new_turn_id();
+        open_view(
+            &mut app,
+            head(2, Some(turn), true),
+            vec![user(1, turn, 1, "问题"), step(2, turn, 0).sent().entry()],
+        );
+        let mut output = Vec::new();
+        {
+            let viewport = Viewport::Fixed(Rect::new(0, 0, 80, 12));
+            let mut terminal = Terminal::with_options(
+                CrosstermBackend::new(&mut output),
+                TerminalOptions { viewport },
+            )?;
+            app.input.set_text("草稿");
+            draw_terminal(&mut terminal, &mut app)?;
+            let many_lines = (0..40).map(|i| format!("第 {i} 行\n")).collect::<String>();
+            app.apply_view(text(2, 0, 0, &[(&many_lines, false)]));
+            draw_terminal(&mut terminal, &mut app)?;
+            app.tick_spinner(Instant::now() + SPINNER_INTERVAL);
+            draw_terminal(&mut terminal, &mut app)?;
+            app.apply_builtin("/help");
+            draw_terminal(&mut terminal, &mut app)?;
+        }
+        let output = String::from_utf8(output).unwrap();
+        let mut remaining = output.as_str();
+        for i in 0..4 {
+            let (frame, rest) = remaining.split_once("\x1b[?2026l").expect("同步帧未结束");
+            remaining = rest;
+            assert!(
+                frame.starts_with("\x1b[?2026h\x1b[?25l"),
+                "第 {i} 帧应先隐藏光标"
+            );
+            if i == 3 {
+                assert!(!frame.contains("\x1b[?25h"), "帮助面板没有光标");
+            } else {
+                assert_eq!(frame.matches("\x1b[?25h").count(), 1);
+                assert!(frame.ends_with("\x1b[?25h"));
+                if i > 0 {
+                    assert!(frame.ends_with("\x1b[12;7H\x1b[?25h"), "光标应回到草稿末尾");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_frame_still_ends_the_synchronized_update() {
+        use ratatui::backend::CrosstermBackend;
+        use ratatui::layout::Rect;
+        use ratatui::{Terminal, TerminalOptions, Viewport};
+        use std::io::{self, Write};
+
+        #[derive(Default)]
+        struct FailFirstFlush {
+            bytes: Vec<u8>,
+            failed: bool,
+        }
+
+        impl Write for FailFirstFlush {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if !self.failed {
+                    self.failed = true;
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            }
+        }
+
+        let mut output = FailFirstFlush::default();
+        let viewport = Viewport::Fixed(Rect::new(0, 0, 80, 12));
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(&mut output),
+            TerminalOptions { viewport },
+        )
+        .unwrap();
+        let error = draw_terminal(&mut terminal, &mut test_app(true)).unwrap_err();
+        drop(terminal);
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(
+            output.bytes.ends_with(b"\x1b[?2026l"),
+            "刷新失败后仍应解除同步"
+        );
+    }
+
     #[test]
     fn terminal_cleanup_restores_on_normal_error_and_panic_paths() {
         const PROBE: &str = "LATTICE_TUI_CLEANUP_PROBE";
         if let Ok(mode) = std::env::var(PROBE) {
             let run = || -> std::io::Result<()> {
-                let _cleanup = TerminalCleanup { kitty: false };
+                let _cleanup = TerminalCleanup::new(false);
                 install_cleanup_panic_hook(false);
                 enable_terminal_modes(&mut std::io::stdout(), false)?;
                 if mode == "panic" {
@@ -2428,6 +3182,151 @@ mod tests {
             let enabled = output.stdout.windows(5).position(|s| s == b"\x1b[1 q");
             assert!(enabled.unwrap() < restored.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_io_suspends_and_resumes_real_pty_across_external_editor() {
+        const PROBE: &str = "LATTICE_TUI_EDITOR_PTY_PROBE";
+        if let Some(finished) = std::env::var_os(PROBE) {
+            let mut cleanup = TerminalCleanup::new(true);
+            crossterm::terminal::enable_raw_mode().expect("进入 raw 模式");
+            let terminal = ratatui::try_init().expect("初始化备用屏幕");
+            enable_terminal_modes(&mut std::io::stdout(), true).expect("启用终端增强模式");
+            let mut app = test_app(true);
+            let mut io = TerminalIo::new(terminal, &mut cleanup).expect("接管终端");
+            io.draw(&mut app).expect("首帧绘制");
+
+            let first = io
+                .next_event()
+                .await
+                .expect("读取首个按键")
+                .expect("首个按键无 I/O 错误");
+            assert!(matches!(first, Event::Key(_)));
+
+            let fut = io
+                .begin_editor("before\n".into())
+                .expect("挂起终端并启动外部编辑器");
+            let edited = fut.await.expect("外部编辑器应成功退出");
+            assert_eq!(edited, "before\nfrom-pty-editor\n");
+
+            // 主端不回复 DSR `\x1b[6n`：恢复阶段不得依赖光标位置查询，也不得被残留唤醒字节打断。
+            io.finish_editor().expect("恢复备用屏幕与事件流");
+            io.draw(&mut app).expect("恢复后立即重绘");
+
+            let after = io
+                .next_event()
+                .await
+                .expect("恢复后继续读取按键")
+                .expect("恢复后按键无 I/O 错误");
+            assert!(matches!(
+                after,
+                Event::Key(KeyEvent {
+                    code: KeyCode::Char('x'),
+                    ..
+                })
+            ));
+            drop(io);
+            drop(cleanup);
+            // 终端收回后 SIGINT 恢复默认动作：本进程应在这里被它结束。
+            std::fs::write(finished, b"").expect("记录流程已走完");
+            signal_hook::low_level::raise(SIGINT).expect("向自身发送 SIGINT");
+            return;
+        }
+
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let finished = dir.path().join("finished");
+        let editor_path = dir.path().join("pty-ed");
+        {
+            let mut child = std::process::Command::new("tee")
+                .arg("--")
+                .arg(&editor_path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("写入编辑器脚本");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                // 终端的 Ctrl+C 会把 SIGINT 同时发给编辑器与 TUI；脚本替它发给 TUI。
+                .write_all(
+                    b"#!/bin/sh\nkill -INT \"$PPID\"\nprintf 'from-pty-editor\\n' >> \"$1\"\n",
+                )
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+            std::fs::set_permissions(&editor_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("打开 PTY 主端");
+        grantpt(&master).expect("grantpt");
+        unlockpt(&master).expect("unlockpt");
+        let slave_name = ptsname(&master, Vec::new()).expect("ptsname");
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(slave_name.to_str().unwrap())
+            .expect("打开 PTY 从端");
+        rustix::termios::tcsetwinsize(
+            &slave,
+            rustix::termios::Winsize {
+                ws_row: 24,
+                ws_col: 80,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .expect("设置 PTY 窗口尺寸");
+
+        let mut master_file = std::fs::File::from(master);
+        let slave_out = slave.try_clone().unwrap();
+        let slave_err = slave.try_clone().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::tests::terminal_io_suspends_and_resumes_real_pty_across_external_editor",
+                "--nocapture",
+            ])
+            .env(PROBE, &finished)
+            .env("VISUAL", &editor_path)
+            .stdin(slave)
+            .stdout(slave_out)
+            .stderr(slave_err)
+            .spawn()
+            .expect("启动 PTY 子进程");
+
+        // 后台持续排空 PTY 主端输出，防止子进程 stdout 写阻塞；故意不回复任何 `\x1b[6n`。
+        let mut writer = master_file.try_clone().expect("复制 PTY 主端句柄");
+        let drainer = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = master_file.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(80));
+        writer.write_all(b"\x07").expect("发送 Ctrl+G 触发挂起");
+        std::thread::sleep(Duration::from_millis(120));
+        writer.write_all(b"x").expect("编辑器退出后发送后续按键");
+
+        let status = child.wait().expect("等待 PTY 子进程退出");
+        drop(writer);
+        let _ = drainer.join();
+        assert!(
+            finished.exists(),
+            "真实 PTY 下 Ctrl+G 挂起恢复必须零错误走完：{status}"
+        );
+        assert_eq!(
+            status.signal(),
+            Some(SIGINT),
+            "终端收回后 SIGINT 应恢复默认动作：{status}"
+        );
     }
 
     #[test]
@@ -2508,20 +3407,18 @@ mod tests {
         let screen = |app: &mut App, width, height| {
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| crate::view::draw(frame, app))
-                .unwrap();
+            crate::view::draw(&mut terminal, app).unwrap();
             (
                 buffer_text(terminal.backend().buffer()),
                 terminal.get_cursor_position().unwrap(),
             )
         };
-        let (shown, cursor) = screen(&mut app, 30, 8);
+        let (shown, cursor) = screen(&mut app, 30, 7);
         assert_eq!(shown.lines().nth(6).unwrap().trim(), "p/m6 · 当前");
         assert!(!shown.contains("p/m0"), "{shown}");
         assert_eq!((cursor.x, cursor.y), (0, 6), "光标位于当前候选行");
         app.apply_action(KeyAction::Down);
-        let (down, cursor) = screen(&mut app, 30, 8);
+        let (down, cursor) = screen(&mut app, 30, 7);
         assert_eq!(down.lines().nth(6).unwrap().trim(), "p/m7");
         assert!(!down.contains("p/m3"), "Down 越过原可见区时内部滚动");
         assert_eq!((cursor.x, cursor.y), (0, 6));
@@ -2531,7 +3428,7 @@ mod tests {
         for _ in 0..5 {
             app.apply_action(KeyAction::Up);
         }
-        let (up, cursor) = screen(&mut app, 30, 8);
+        let (up, cursor) = screen(&mut app, 30, 7);
         assert_eq!(up.lines().nth(5).unwrap().trim(), "p/m2");
         assert!(up.contains("p/m0") && !up.contains("p/m7"));
         assert_eq!((cursor.x, cursor.y), (0, 5));
@@ -2541,7 +3438,7 @@ mod tests {
         for _ in 0..20 {
             app.apply_action(KeyAction::Up);
         }
-        let (first, cursor) = screen(&mut app, 30, 8);
+        let (first, cursor) = screen(&mut app, 30, 7);
         assert_eq!(first.lines().nth(3).unwrap().trim(), "p/m0");
         assert_eq!((cursor.x, cursor.y), (0, 3));
         app.apply_action(KeyAction::Submit);
@@ -2550,21 +3447,21 @@ mod tests {
         for _ in 0..20 {
             app.apply_action(KeyAction::Down);
         }
-        let (last, cursor) = screen(&mut app, 30, 8);
+        let (last, cursor) = screen(&mut app, 30, 7);
         assert_eq!(last.lines().nth(6).unwrap().trim(), "p/m9");
         assert_eq!((cursor.x, cursor.y), (0, 6));
         app.apply_action(KeyAction::Submit);
         confirm_chosen_model(&mut app, "p/m9", "底部夹紧");
         open_models(&mut app);
-        let (small, cursor) = screen(&mut app, 7, 5);
+        let (small, cursor) = screen(&mut app, 7, 4);
         assert_eq!(small.lines().nth(2).unwrap().trim(), "过滤：");
         assert!(small.lines().nth(3).unwrap().starts_with("p/m9"));
         assert_eq!((cursor.x, cursor.y), (0, 3));
-        let (filter_only, _) = screen(&mut app, 7, 3);
+        let (filter_only, _) = screen(&mut app, 7, 2);
         assert_eq!(filter_only.lines().nth(1).unwrap().trim(), "过滤：");
         assert!(!filter_only.contains("p/m9"), "只有过滤行空间时不画候选");
         app.apply_action(KeyAction::Paste("P/M9".into()));
-        let (filtered, _) = screen(&mut app, 30, 8);
+        let (filtered, _) = screen(&mut app, 30, 7);
         assert!(filtered.contains("p/m9") && !filtered.contains("p/m6"));
         app.apply_action(KeyAction::Insert('x'));
         assert!(app.apply_action(KeyAction::Submit).is_none());
@@ -2575,7 +3472,7 @@ mod tests {
         app.apply_action(KeyAction::ScrollPageUp);
         app.apply_action(KeyAction::ScrollToBottom);
         app.apply_action(KeyAction::Clear);
-        let (restored, _) = screen(&mut app, 30, 8);
+        let (restored, _) = screen(&mut app, 30, 7);
         assert!(restored.contains("P/M9") && restored.contains("p/m9"));
         assert_eq!(app.input.text(), "hidden draft");
         app.apply_action(KeyAction::Submit);
@@ -2625,9 +3522,7 @@ mod tests {
         let screen = |app: &mut App| {
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 8)).unwrap();
-            terminal
-                .draw(|frame| crate::view::draw(frame, app))
-                .unwrap();
+            crate::view::draw(&mut terminal, app).unwrap();
             buffer_text(terminal.backend().buffer())
         };
         app.apply_builtin("/model");
@@ -2766,9 +3661,7 @@ mod tests {
     fn dock_title(app: &mut App) -> &'static str {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        terminal
-            .draw(|frame| crate::view::draw(frame, app))
-            .unwrap();
+        crate::view::draw(&mut terminal, app).unwrap();
         let screen = terminal
             .backend()
             .buffer()
@@ -2776,10 +3669,12 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        let shown = ["USER", "HELP", "MODEL", "EFFORT", "WARN", "ERROR"]
-            .into_iter()
-            .filter(|title| screen.contains(&format!("── {title} ─")))
-            .collect::<Vec<_>>();
+        let shown = [
+            "PROMPT", "SLASH", "HELP", "MODEL", "EFFORT", "WARN", "ERROR",
+        ]
+        .into_iter()
+        .filter(|title| screen.contains(&format!("── {title} ─")))
+        .collect::<Vec<_>>();
         assert_eq!(shown.len(), 1, "Dock 只显示栈顶：{shown:?}");
         shown[0]
     }
@@ -2797,17 +3692,17 @@ mod tests {
         }
         use Step::*;
         let cases: [(&str, Vec<(Step, &str)>); 4] = [
-            ("输入区", vec![(Notice(NoticeLevel::Info), "USER")]),
+            ("输入区", vec![(Notice(NoticeLevel::Info), "PROMPT")]),
             (
                 "输入区、面板",
-                vec![(Help, "HELP"), (Space, "HELP"), (Esc, "USER")],
+                vec![(Help, "HELP"), (Space, "HELP"), (Esc, "PROMPT")],
             ),
             (
                 "输入区、消息",
                 vec![
                     (Notice(NoticeLevel::Warn), "WARN"),
                     (Notice(NoticeLevel::Error), "ERROR"),
-                    (Esc, "USER"),
+                    (Esc, "PROMPT"),
                 ],
             ),
             (
@@ -2817,7 +3712,7 @@ mod tests {
                     (Notice(NoticeLevel::Warn), "WARN"),
                     (Esc, "HELP"),
                     (Space, "HELP"),
-                    (Esc, "USER"),
+                    (Esc, "PROMPT"),
                 ],
             ),
         ];
@@ -2827,7 +3722,7 @@ mod tests {
         for (name, steps) in cases {
             let mut app = test_app(false);
             app.input.set_text("draft");
-            assert_eq!(dock_title(&mut app), "USER", "{name}");
+            assert_eq!(dock_title(&mut app), "PROMPT", "{name}");
             for (index, (step, top)) in steps.into_iter().enumerate() {
                 let label = format!("{name} 第 {index} 步 {step:?}");
                 let draft = app.input.text();
@@ -2853,7 +3748,7 @@ mod tests {
                 };
                 assert_eq!(app.input.text(), input, "{label}");
                 assert_eq!(dock_title(&mut app), top, "{label}");
-                assert_eq!(app.dock.shows_input(), top == "USER", "{label}");
+                assert_eq!(app.dock.shows_input(), top == "PROMPT", "{label}");
                 assert_eq!(app.focus, Focus::Dock, "{label}");
             }
             // 面板不是状态消息：关闭后对话记录里没有帮助文字。
@@ -2948,6 +3843,12 @@ mod tests {
             for (key, text) in [
                 ("/model", "修改当前会话的模型"),
                 ("/effort", "修改当前会话的推理档位"),
+                ("↑ / ↓", "翻看输入历史"),
+                ("Ctrl+G", "使用外部编辑器编辑"),
+                (
+                    "Shift+↑ / Alt+↑",
+                    "从输入区进入对话记录；末行 ↓ 或 Esc 回到输入区",
+                ),
                 ("Delete", "删除光标处的评论草稿"),
                 ("Ctrl+End", "回到底部并恢复跟随"),
                 (if kitty { "Shift+Enter" } else { "Alt+Enter" }, "换行"),
@@ -2960,6 +3861,160 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn up_down_navigate_multiline_history_and_shift_alt_up_enter_browse_with_backslash_newline() {
+        let mut app = test_app(true);
+        app.term_width = 80;
+        app.term_height = 24;
+        let closed = lattice_local::new_turn_id();
+        app.apply_view(LocalUpdate::Head(head(2, Some(closed), false)));
+        app.apply_view(entry_update(user(1, closed, 1, "seed")));
+        app.apply_view(entry_update(
+            step(2, closed, 0).text("assistant line").finished().entry(),
+        ));
+
+        // 1. 行尾 `\` 加 Enter 在输入区转为换行而不提交，再按普通 Enter 才提交并写入多行历史。
+        app.input.set_text("line one\\");
+        assert!(
+            app.apply_action(KeyAction::Submit).is_none(),
+            "行尾反斜杠按 Enter 应换行而不提交"
+        );
+        assert_eq!(app.input.text(), "line one\n");
+        app.apply_action(KeyAction::Paste("line two".into()));
+        let req = app
+            .apply_action(KeyAction::Submit)
+            .expect("普通 Enter 应提交多行输入");
+        assert!(
+            req.inputs[0].parts
+                == vec![UserInputPart::Text {
+                    text: "line one\nline two".into()
+                }]
+        );
+        // 清理本次提交等待状态，测试空闲输入区的历史与浏览按键。
+        app.apply_submission(LocalUpdate::Submit {
+            update: SubmissionUpdate::Receipt(SubmissionReceipt {
+                turn_id: req.turn_id,
+                result: SubmissionResult::NotAccepted,
+                recovered: true,
+            }),
+        });
+        app.dock.release();
+        app.input.set_text("current wip");
+
+        // 2. 首行按 ↑ 翻看历史并暂存草稿，不会误入对话记录浏览态；多行历史内逐行上移后继续翻看，末行 ↓ 还原草稿。
+        app.apply_action(KeyAction::Up);
+        assert_eq!(app.focus, Focus::Dock, "输入区首行按 ↑ 不应进入对话记录");
+        assert_eq!(app.input.text(), "line one\nline two");
+        app.apply_action(KeyAction::Down);
+        assert_eq!(app.input.text(), "current wip", "末行按 ↓ 应还原未发草稿");
+
+        // 修改召回的历史后脱离翻看态，在末行按 ↓ 不会覆盖用户的编辑。
+        app.apply_action(KeyAction::Up);
+        app.apply_action(KeyAction::Insert('!'));
+        assert_eq!(app.input.text(), "line one\nline two!");
+        app.apply_action(KeyAction::Down);
+        assert_eq!(
+            app.input.text(),
+            "line one\nline two!",
+            "编辑历史记录后按 ↓ 不得抹掉修改"
+        );
+
+        // 3. Shift+↑ / Alt+↑ 进入对话记录浏览光标；评论编辑器中同样支持行尾 `\` 加 Enter 换行。
+        handle_input_event(
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT)),
+        );
+        assert!(
+            matches!(app.focus, Focus::Transcript(_)),
+            "Shift+↑ 应从输入区进入对话记录浏览光标"
+        );
+        // 在浏览态中用普通 ↑ 逐行上移到助手正文行，验证 Shift+↑ 进入后普通 ↑ 照常移动。
+        for _ in 0..5 {
+            app.apply_action(KeyAction::Up);
+            app.apply_action(KeyAction::Submit);
+            if app.drafts.is_editing() {
+                break;
+            }
+        }
+        assert!(app.drafts.is_editing(), "应在助手正文行打开评论编辑器");
+        app.apply_action(KeyAction::Paste("comment part 1\\".into()));
+        app.apply_action(KeyAction::Submit);
+        assert!(
+            app.drafts.is_editing(),
+            "评论编辑器中行尾反斜杠按 Enter 应换行而不保存退出"
+        );
+        app.apply_action(KeyAction::Paste("comment part 2".into()));
+        app.apply_action(KeyAction::Submit);
+        assert!(!app.drafts.is_editing(), "普通 Enter 应保存多行评论草稿");
+        assert_eq!(
+            app.drafts.draft_comments()[0].text,
+            "comment part 1\ncomment part 2"
+        );
+    }
+
+    #[test]
+    fn help_panel_scrolls_internally_on_short_terminals_and_clamps_bounds() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = test_app(true);
+        // 填充足够长的对话记录，使 16 行高的终端里 Dock 上限夹紧到 7 行（可见内容 5 行）。
+        let t1 = lattice_local::new_turn_id();
+        app.apply_view(LocalUpdate::Head(head(2, Some(t1), false)));
+        app.apply_view(entry_update(user(1, t1, 1, &"x\n".repeat(12))));
+        app.apply_view(entry_update(
+            step(2, t1, 0).text("reply").finished().entry(),
+        ));
+        app.apply_builtin("/help");
+
+        let render_screen = |app: &mut App| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+            crate::view::draw(&mut terminal, app).unwrap();
+            buffer_text(terminal.backend().buffer())
+        };
+
+        let top_screen = render_screen(&mut app);
+        let top_title = top_screen
+            .lines()
+            .find(|line| line.starts_with("── HELP"))
+            .expect("应渲染 HELP 标题线");
+        assert!(
+            top_title.contains("↓ ") && !top_title.contains("↑ "),
+            "顶部时应提示下方隐藏行数：{top_title}"
+        );
+        assert!(top_screen.contains("命令") && !top_screen.contains("Ctrl+End"));
+
+        // 连续按 ↓ 滚到底部并验证夹紧，底部 Ctrl+End 行可见。
+        for _ in 0..30 {
+            app.apply_action(KeyAction::Down);
+        }
+        let bottom_screen = render_screen(&mut app);
+        let bottom_title = bottom_screen
+            .lines()
+            .find(|line| line.starts_with("── HELP"))
+            .expect("应渲染 HELP 标题线");
+        assert!(
+            bottom_title.contains("↑ ") && !bottom_title.contains("↓ "),
+            "滚到底部后只应显示上方隐藏行数：{bottom_title}"
+        );
+        assert!(
+            bottom_screen.contains("Ctrl+End"),
+            "小终端中滚到底部后应能看到最后一行帮助：{bottom_screen}"
+        );
+
+        // 按一次 ↑ 立即向上回滚 1 行，证明底部已夹紧、未累积超界偏移。
+        app.apply_action(KeyAction::Up);
+        let up_once = render_screen(&mut app);
+        let up_title = up_once
+            .lines()
+            .find(|line| line.starts_with("── HELP"))
+            .unwrap();
+        assert!(
+            up_title.contains("↓ 1 行"),
+            "底部按一次 ↑ 应立即出现 ↓ 1 行：{up_title}"
+        );
     }
 
     /// WARN / ERROR 暂驻时直接打字：消息释放回对话记录，字符与粘贴进入露出的模块，不被吞掉。
@@ -3032,9 +4087,7 @@ mod tests {
         assert!(app.dock.message_id().is_none());
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
-        terminal
-            .draw(|frame| crate::view::draw(frame, &mut app))
-            .unwrap();
+        crate::view::draw(&mut terminal, &mut app).unwrap();
         let shown = buffer_text(terminal.backend().buffer());
         assert!(shown.contains("过滤：q"), "{shown}");
         assert_eq!(app.input.text(), "hidden draft");

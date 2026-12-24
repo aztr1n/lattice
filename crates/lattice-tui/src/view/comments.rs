@@ -156,16 +156,24 @@ pub(super) fn attach(app: &App, transcript: &mut Transcript, wait_start: usize, 
         }
     }
     let old_owners = std::mem::take(&mut transcript.owners);
+    let old_codes = std::mem::take(&mut transcript.code_blocks);
     let old_len = old_lines.len();
     let mut relocation = Vec::with_capacity(old_len);
+    let mut draft_jumps = Vec::new();
 
     let mut fallback = Some(fallback);
-    for (row, (line, owner)) in old_lines.into_iter().zip(old_owners).enumerate() {
+    for (row, ((line, owner), code)) in old_lines
+        .into_iter()
+        .zip(old_owners)
+        .zip(old_codes)
+        .enumerate()
+    {
         if row == wait_start
             && let Some(items) = fallback.take()
             && !items.is_empty()
         {
             for draft in items {
+                draft_jumps.push(transcript.lines.len().saturating_add(1));
                 render_draft(transcript, draft, width);
             }
             let wait_has_text = line
@@ -178,21 +186,26 @@ pub(super) fn attach(app: &App, transcript: &mut Transcript, wait_start: usize, 
                     id: owner.id,
                     row: 0,
                 });
+                transcript.code_blocks.push(None);
             }
         }
         relocation.push(transcript.lines.len());
         transcript.lines.push(line);
         transcript.owners.push(owner);
+        transcript.code_blocks.push(code);
         while anchored.peek().is_some_and(|p| p.after == row) {
             let Some(draft) = anchored.next() else {
                 break;
             };
+            draft_jumps.push(transcript.lines.len().saturating_add(2));
             render_draft(transcript, draft, width);
         }
     }
 
     if let Some(items) = fallback.take() {
         for draft in items {
+            let gap = usize::from(!transcript.lines.is_empty());
+            draft_jumps.push(transcript.lines.len().saturating_add(gap + 1));
             render_draft(transcript, draft, width);
         }
     }
@@ -202,6 +215,14 @@ pub(super) fn attach(app: &App, transcript: &mut Transcript, wait_start: usize, 
             *row = *mapped;
         }
     }
+    for row in &mut transcript.jump_rows {
+        if let Some(mapped) = relocation.get(*row) {
+            *row = *mapped;
+        }
+    }
+    transcript.jump_rows.extend(draft_jumps);
+    transcript.jump_rows.sort_unstable();
+    transcript.jump_rows.dedup();
 }
 
 /// 锚点元素的视觉行从元素正文起点铺底色到文字结束处；列表符号等前缀与行尾空白不铺。
@@ -274,6 +295,7 @@ fn render_draft(transcript: &mut Transcript, placed: PlacedDraft<'_>, width: u16
             id: placed.id,
             row: row.saturating_sub(start),
         }));
+    transcript.code_blocks.resize(transcript.lines.len(), None);
 }
 
 /// 渲染单张评论卡片（供已发送自包含评论、屏内锚点草稿与底部兜底草稿共用）。
@@ -371,13 +393,7 @@ fn tag_row(card_w: usize, right: &[String]) -> Vec<Span<'static>> {
     }
     let mut spans = vec![
         Span::raw(" ".repeat(CARD_PAD)),
-        Span::styled(
-            tag,
-            Style::default()
-                .fg(crate::theme::palette().comment_tag_fg)
-                .bg(crate::theme::palette().comment_tag_bg)
-                .add_modifier(ratatui::style::Modifier::BOLD),
-        ),
+        Span::styled(tag, tag_style()),
     ];
     if !right.is_empty() {
         let right = right.join(" · ");

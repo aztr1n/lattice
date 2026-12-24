@@ -11,8 +11,10 @@
 | `src/session.rs` | 启动时创建或打开会话，传递 Agent 与 CXP 节点名单，把对话条目转换为显示块 |
 | `src/connection.rs` | 回执、会话头、异常与结局到状态消息的转换 |
 | `src/blocks.rs` | 显示块列表与原位更新 |
-| `src/input.rs` | 输入区、图片粘贴、按键与输入历史 |
-| `src/clipboard.rs` | 剪贴板读取与图片暂存 |
+| `src/input.rs` | 输入区、图片与长粘贴折叠原子、按键与输入历史 |
+| `src/completion.rs` | 实时 `/` 命令补全 |
+| `src/editor.rs` | 外部编辑器调用、临时文件与图片标记往返 |
+| `src/clipboard.rs` | 剪贴板读写、OSC 52 终端复制与图片暂存 |
 | `src/comment.rs` | 评论的锚定与编解码 |
 | `src/drafts.rs` | 本地评论草稿 |
 | `src/probe.rs` | 启动时的终端能力问答 |

@@ -30,7 +30,7 @@
 | 台账、私有文件权限或状态路径 | [私有存储与持久化](../../docs/architecture/storage.md) |
 | 凭据脱敏 | [文本脱敏与诊断规整](../../docs/architecture/sanitization.md) |
 | 会话绑定、提交准入、取消与找回 | [重开、取消与未完成状态](../../docs/architecture/session/recovery.md)、[实现模块与公开操作](../../docs/architecture/session/operations.md) |
-| `/usage` 计数、缓存命中率与费用展示 | [用量、缓存与费用](../../docs/architecture/llm/usage.md)、[TUI 布局](../../docs/architecture/tui/layout.md#statusline) |
+| `/usage` 计数、缓存命中率与费用展示 | [用量、缓存与费用](../../docs/architecture/llm/usage.md)、[TUI 本轮用量](../../docs/architecture/tui/layout.md#本轮与上下文用量) |
 
 ## 约束
 

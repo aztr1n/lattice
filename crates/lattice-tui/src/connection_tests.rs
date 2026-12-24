@@ -79,11 +79,9 @@ fn completed_warn_parks_in_dock_and_returns_once_to_transcript_on_escape() {
             .any(|line| line.trim() == format!("✓ {expected}"))
     );
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
-    terminal
-        .draw(|frame| crate::view::draw(frame, &mut app))
-        .unwrap();
+    crate::view::draw(&mut terminal, &mut app).unwrap();
     let screen = buffer_text(terminal.backend().buffer());
-    assert!(screen.lines().any(|line| line.contains("── WARN ──")));
+    assert!(screen.lines().any(|line| line.starts_with("── WARN ")));
     assert!(
         screen
             .lines()
@@ -356,7 +354,7 @@ fn own_submission_shows_derived_wait_hint_until_entries_arrive_with_node_titles(
     let (t, session) = app.submission_identity().unwrap();
     assert_eq!(req.turn_id, t);
     assert_eq!(session, sid());
-    // A1：不插乐观 USER 块，仅从状态派生“正在提交请求…”并维持 owners 与 lines 一一对应。
+    // A1：不插乐观 PROMPT 块，仅从状态派生“正在提交请求…”并维持 owners 与 lines 一一对应。
     let waiting = crate::view::render_transcript(&app, 80);
     assert_eq!(waiting.lines.len(), waiting.owners.len());
     assert!(
@@ -369,8 +367,8 @@ fn own_submission_shows_derived_wait_hint_until_entries_arrive_with_node_titles(
     let shown_wait = transcript(&app);
     assert!(shown_wait.contains("正在提交请求…"), "{shown_wait}");
     assert!(
-        !shown_wait.contains("── USER "),
-        "未落盘前不得渲染乐观 USER 块"
+        !shown_wait.contains("── PROMPT "),
+        "未落盘前不得渲染乐观 PROMPT 块"
     );
     app.push_status(status(NoticeLevel::Info, "after submit"));
     app.apply_submission(receipt(t, accepted(t)));
@@ -402,11 +400,11 @@ fn own_submission_shows_derived_wait_hint_until_entries_arrive_with_node_titles(
     assert_eq!(shown.matches("hello there").count(), 1, "{shown}");
     let user_line = shown
         .lines()
-        .find(|line| line.contains("── USER "))
-        .expect("应渲染持久化 USER 标题线");
+        .find(|line| line.contains("── PROMPT "))
+        .expect("应渲染持久化 PROMPT 标题线");
     assert!(
         user_line.ends_with("@1 ──"),
-        "USER 标题线应标注 @1：{user_line}"
+        "PROMPT 标题线应标注 @1：{user_line}"
     );
     let assistant_line = shown
         .lines()
@@ -784,12 +782,12 @@ fn generating_text_is_replaced_by_the_entry_and_restarts_on_retry() {
         head(2, Some(t), true),
         vec![user(1, t, 1, "prompt"), step(2, t, 0).sent().entry()],
     );
-    // reasoning 不显示，但计入续发的字节位置。
+    // reasoning 与正文均计入续发的字节位置；正文开始后 reasoning 自动折成单行摘要。
     app.apply_view(text(2, 0, 0, &[("Hel", false), ("think", true)]));
     app.apply_view(text(2, 0, 8, &[("lo", false)]));
     let shown = transcript(&app);
     assert!(
-        shown.contains("Hello") && !shown.contains("think"),
+        shown.contains("Hello") && shown.contains("▸ 思考 · think"),
         "{shown}"
     );
     app.push_status(status(NoticeLevel::Info, "after text"));
@@ -1085,7 +1083,7 @@ fn lost_observation_marks_running_tools_unknown_and_keeps_the_turn_running() {
         ],
     );
     let shown = transcript(&app);
-    assert!(shown.contains("  dev.fs.read {} · 运行中"));
+    assert!(shown.contains("  ⠋ dev.fs.read {} · 运行中"), "{shown}");
     assert!(!shown.contains("外部效果"));
     app.apply_view(LocalUpdate::Connection {
         status: ConnectionStatus::Idle,
@@ -1744,7 +1742,7 @@ fn context_op_renders_channel_and_edits_and_titles_use_node_ids() {
         "存在前置 ContextOp 时，before 必须取已装入的最早条目节点"
     );
 
-    // 独立 Input（尚未被任何 Step 0 认领）应渲染 USER 标题线并标注自身 @1。
+    // 独立 Input（尚未被任何 Step 0 认领）应渲染 PROMPT 标题线并标注自身 @1。
     let mut standalone = test_app(true);
     open_view(
         &mut standalone,
@@ -1754,8 +1752,8 @@ fn context_op_renders_channel_and_edits_and_titles_use_node_ids() {
     let shown = transcript(&standalone);
     let user_header = shown
         .lines()
-        .find(|line| line.contains("── USER "))
-        .expect("独立 Input 应显示 USER 标题线");
+        .find(|line| line.contains("── PROMPT "))
+        .expect("独立 Input 应显示 PROMPT 标题线");
     assert!(
         user_header.ends_with("@1 ──"),
         "独立 Input 标题线应以 @1 标注节点号：{user_header}"
@@ -1782,9 +1780,12 @@ fn context_op_renders_channel_and_edits_and_titles_use_node_ids() {
     assert!(!shown.contains("正在提交请求…") && !shown.contains("等待对话同步"));
     let header = shown
         .lines()
-        .find(|line| line.contains("── USER "))
+        .find(|line| line.contains("── PROMPT "))
         .unwrap();
-    assert!(header.ends_with("@1 ──"), "USER 标题线应标注 @1：{header}");
+    assert!(
+        header.ends_with("@1 ──"),
+        "PROMPT 标题线应标注 @1：{header}"
+    );
     let assistant = shown
         .lines()
         .find(|line| line.contains("── unused "))
@@ -1822,7 +1823,7 @@ fn incompatible_backend_observation_loss_never_suggests_reconnect() {
     );
 }
 
-/// statusline 的运行状态只按条目与生成中的文字判定；断连时替换为已离线。
+/// 运行状态只按条目与生成中的文字判定；断连时替换为已离线。
 #[test]
 fn activity_follows_entries_and_generating_text() {
     let mut app = test_app(true);
@@ -1881,9 +1882,124 @@ async fn elapsed_seconds_tick_while_running() {
     assert!(!app.tick_elapsed(start + std::time::Duration::from_secs(9)));
 }
 
-/// 工具行在工具名后写截断的单行参数 JSON；成功行没有 `▸`，运行中写“运行中”。
-#[test]
-fn tool_lines_show_arguments_and_static_running() {
+/// 运行中动态指示按 120ms 节流推进，空闲或离线时归零且不再触发重绘。
+#[tokio::test(start_paused = true)]
+async fn spinner_ticks_throttled_while_running_and_stops_when_idle_or_offline() {
+    let mut app = test_app(true);
+    let t = turn(1);
+    let start = tokio::time::Instant::now();
+    // 空闲时绝不触发重绘。
+    assert!(!app.tick_spinner(start + std::time::Duration::from_millis(500)));
+    assert_eq!(app.spinner_frame, 0);
+
+    open_view(
+        &mut app,
+        head(2, Some(t), true),
+        vec![user(1, t, 1, "prompt"), step(2, t, 0).sent().entry()],
+    );
+    let running_start = tokio::time::Instant::now();
+    assert_eq!(app.spinner_frame, 0);
+    assert!(!app.tick_spinner(running_start + std::time::Duration::from_millis(60)));
+    assert!(app.tick_spinner(running_start + std::time::Duration::from_millis(120)));
+    assert_eq!(app.spinner_frame, 1);
+    assert!(!app.tick_spinner(running_start + std::time::Duration::from_millis(200)));
+    assert!(app.tick_spinner(running_start + std::time::Duration::from_millis(240)));
+    assert_eq!(app.spinner_frame, 2);
+
+    // 断连后立即归零并停止节流重绘。
+    app.connection_lost(&ConnectionStatus::Eof);
+    assert_eq!(app.spinner_frame, 0);
+    assert!(!app.tick_spinner(running_start + std::time::Duration::from_millis(480)));
+
+    // 回到空闲后同样不再触发重绘。
+    app.connected = true;
+    app.apply_view(entry_update(
+        step(2, t, 0).sent().text("done").finished().entry(),
+    ));
+    assert_eq!(app.phase, TurnPhase::Idle);
+    assert_eq!(app.spinner_frame, 0);
+    assert!(!app.tick_spinner(running_start + std::time::Duration::from_secs(2)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnected_turn_keeps_the_dock_still_after_dismissing_the_warning() {
+    let mut app = test_app(true);
+    let t = turn(1);
+    open_view(
+        &mut app,
+        head(2, Some(t), true),
+        vec![user(1, t, 1, "prompt"), step(2, t, 0).sent().entry()],
+    );
+    app.apply_view(LocalUpdate::Connection {
+        status: ConnectionStatus::Eof,
+    });
+    app.apply_action(KeyAction::Clear);
+    assert!(app.dock.shows_input());
+    let later = Instant::now() + Duration::from_secs(3);
+    assert!(!app.tick_elapsed(later), "离线后隐藏的计时不应再请求重绘");
+    assert!(!app.tick_spinner(later));
+}
+
+#[tokio::test(start_paused = true)]
+async fn running_status_sits_above_the_dock_title_and_clears_when_the_turn_ends() {
+    let mut app = test_app(true);
+    let t = turn(1);
+    open_view(
+        &mut app,
+        head(2, Some(t), true),
+        vec![user(1, t, 1, "prompt"), step(2, t, 0).sent().entry()],
+    );
+    app.input.set_text("下一条");
+    assert!(app.apply_action(KeyAction::Submit).is_none());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
+    // 返回 Dock 标题线、它上一行与光标位置。
+    let mut draw = |app: &mut App| {
+        crate::view::draw(&mut terminal, app).unwrap();
+        let screen = buffer_text(terminal.backend().buffer());
+        let lines = screen.lines().collect::<Vec<_>>();
+        let title = lines
+            .iter()
+            .rposition(|row| row.starts_with("── PROMPT "))
+            .unwrap();
+        (
+            lines[title].to_owned(),
+            lines[title - 1].trim_end().to_owned(),
+            terminal.get_cursor_position().unwrap(),
+        )
+    };
+    let (title, status, cursor) = draw(&mut app);
+    assert_eq!(status, "⠋ 等待中 0s");
+    assert!(title.starts_with("── PROMPT  $? ───"), "{title}");
+    assert!(
+        title.ends_with(" 本轮结束后才能提交 · Ctrl+C 取消 ── unused · model-a · 11111111 ──"),
+        "{title}"
+    );
+    let start = Instant::now();
+    for tick in 1..=10 {
+        let now = start + Duration::from_millis(120 * tick);
+        app.tick_elapsed(now);
+        app.tick_spinner(now);
+        let (moved_title, status, moved) = draw(&mut app);
+        assert_eq!(cursor, moved);
+        assert_eq!(moved_title, title, "运行状态不写在标题线上");
+        let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][tick as usize % 10];
+        let secs = 120 * tick / 1000;
+        assert_eq!(status, format!("{spinner} 等待中 {secs}s"));
+    }
+    app.apply_view(text(2, 0, 0, &[("答", false)]));
+    assert_eq!(draw(&mut app).1, "⠋ 生成中 1s");
+    app.apply_view(entry_update(
+        step(2, t, 0).sent().text("答").finished().entry(),
+    ));
+    app.refresh_submit_block();
+    let (idle, status, _) = draw(&mut app);
+    assert!(status.is_empty(), "{status}");
+    assert!(idle.starts_with("── PROMPT  $? ───"), "{idle}");
+}
+
+/// 工具行在工具名后写截断的单行参数 JSON；成功行没有 `▸`，运行中带动态指示与“运行中”。
+#[tokio::test(start_paused = true)]
+async fn tool_lines_show_arguments_and_dynamic_running() {
     let mut app = test_app(true);
     let t = turn(1);
     open_view(
@@ -1896,8 +2012,14 @@ fn tool_lines_show_arguments_and_static_running() {
     );
     let shown = transcript(&app);
     assert!(
-        shown.contains(r#"observe__workspace {"path":"a.txt"} · 运行中"#),
+        shown.contains(r#"⠋ observe__workspace {"path":"a.txt"} · 运行中"#),
         "{shown}"
+    );
+    assert!(app.tick_spinner(tokio::time::Instant::now() + std::time::Duration::from_millis(120)));
+    let ticked = transcript(&app);
+    assert!(
+        ticked.contains(r#"⠙ observe__workspace {"path":"a.txt"} · 运行中"#),
+        "{ticked}"
     );
     app.apply_view(entry_update(
         step(2, t, 0).sent().executing().tool(1, true).entry(),
@@ -2296,4 +2418,114 @@ fn detach_store_hints_follow_each_error_as_separate_lines() {
         ],
         "复合交接报告应将每条提示紧贴各自错误，并保留取消和结局顺序"
     );
+}
+
+#[test]
+fn external_editor_statuses_follow_hig_line_order_and_levels() {
+    use crate::connection::editor_failed_status;
+    use crate::editor::EditorError;
+
+    let cases: &[(EditorError, NoticeLevel, &[&str])] = &[
+        (
+            EditorError::InvalidCommand,
+            NoticeLevel::Warn,
+            &[
+                "警告：无法解析外部编辑器命令，输入保持原样",
+                "请检查环境变量 `VISUAL` 或 `EDITOR`",
+            ],
+        ),
+        (
+            EditorError::MissingProgram {
+                program: "nvim".into(),
+                variable: Some("VISUAL"),
+            },
+            NoticeLevel::Warn,
+            &[
+                "警告：未找到 `VISUAL` 指定的编辑器 `nvim`，输入保持原样",
+                "请安装它，或修改环境变量 `VISUAL`",
+            ],
+        ),
+        (
+            EditorError::MissingProgram {
+                program: "vi".into(),
+                variable: None,
+            },
+            NoticeLevel::Warn,
+            &[
+                "警告：未找到外部编辑器 `vi`，输入保持原样",
+                "请安装对应编辑器，或设置环境变量 `VISUAL` 或 `EDITOR`",
+            ],
+        ),
+        (
+            EditorError::Aborted,
+            NoticeLevel::Warn,
+            &["警告：外部编辑器未正常退出，输入保持原样"],
+        ),
+        (
+            EditorError::Io("permission denied".into()),
+            NoticeLevel::Error,
+            &[
+                "错误：无法运行外部编辑器，输入保持原样",
+                "详细信息：permission denied",
+            ],
+        ),
+    ];
+
+    for (error, expected_level, expected_lines) in cases {
+        let actual = editor_failed_status(error);
+        assert_eq!(actual.level, *expected_level);
+        assert_eq!(
+            actual.text.lines().collect::<Vec<_>>(),
+            *expected_lines,
+            "外部编辑器提示行不符：{error:?}"
+        );
+    }
+}
+
+#[test]
+fn clipboard_copy_statuses_follow_hig_line_order_and_levels() {
+    use crate::clipboard::{Backend, CopyError};
+    use crate::connection::clipboard_copy_failed_status;
+
+    let cases: &[(CopyError, NoticeLevel, &[&str])] = &[
+        (
+            CopyError::Missing(Backend::Wayland),
+            NoticeLevel::Error,
+            &[
+                "错误：文本超过 1 MiB 且未找到 `wl-copy`，剪贴板保持原样",
+                "请安装 `wl-clipboard`",
+            ],
+        ),
+        (
+            CopyError::Missing(Backend::X11),
+            NoticeLevel::Error,
+            &[
+                "错误：文本超过 1 MiB 且未找到 `xclip`，剪贴板保持原样",
+                "请安装 `xclip`",
+            ],
+        ),
+        (
+            CopyError::Failed("wl-copy 执行失败（退出码 1）".into()),
+            NoticeLevel::Error,
+            &[
+                "错误：文本超过 1 MiB 且无法写入系统剪贴板，剪贴板保持原样",
+                "详细信息：wl-copy 执行失败（退出码 1）",
+            ],
+        ),
+        (
+            CopyError::TooLargeWithoutSession,
+            NoticeLevel::Error,
+            &["错误：未检测到本地图形会话，无法复制超过 1 MiB 的文本，剪贴板保持原样"],
+        ),
+    ];
+
+    for (error, expected_level, expected_lines) in cases {
+        let actual = clipboard_copy_failed_status(error);
+        assert_eq!(actual.level, *expected_level);
+        assert_eq!(
+            actual.text.lines().collect::<Vec<_>>(),
+            *expected_lines,
+            "剪贴板复制提示行不符：{error:?}"
+        );
+    }
 }

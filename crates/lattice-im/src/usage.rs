@@ -64,7 +64,7 @@ fn format_token_metric(metric: &TokenSummary) -> String {
     }
 }
 
-/// 缓存命中率显示条件与 TUI statusline 一致：
+/// 缓存命中率显示条件与 TUI 标题线上的本轮用量一致：
 /// 仅在有尝试、`input` 与 `cache_read` 均 `complete` 且未溢出、`input > 0` 时显示四舍五入整数百分比，
 /// 保留超过 100% 的报告比例而不钳制。
 fn format_cache_hit_rate(total: &UsageSummary) -> String {

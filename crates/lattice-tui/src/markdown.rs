@@ -39,6 +39,8 @@ pub(crate) struct RenderedLine {
     pub(crate) line: Line<'static>,
     pub(crate) element: Option<SourceElement>,
     pub(crate) ending_items: Vec<std::ops::Range<usize>>,
+    pub(crate) code_block: Option<std::rc::Rc<str>>,
+    pub(crate) block_start: bool,
 }
 
 impl std::ops::Deref for RenderedLine {
@@ -62,6 +64,8 @@ fn mapped(
         line,
         element: element.clone(),
         ending_items: Vec::new(),
+        code_block: None,
+        block_start: false,
     })
 }
 
@@ -76,10 +80,18 @@ fn source_element(source: &str, range: std::ops::Range<usize>) -> Option<SourceE
     })
 }
 
-/// 正文只由原文与宽度决定；一次完整投影结束即回收不再使用的版本。
+/// 渲染结果只由内容种类、宽度与原文决定；一次完整投影结束即回收不再使用的版本。
 #[derive(Default)]
 pub(crate) struct RenderCache {
-    entries: std::collections::HashMap<u16, std::collections::HashMap<String, CachedBody>>,
+    entries:
+        std::collections::HashMap<(Content, usize), std::collections::HashMap<String, CachedBody>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Content {
+    Markdown,
+    /// 工具详情框的标签与按顺序尝试的语法。
+    ToolBox(&'static str, &'static [&'static str]),
 }
 
 struct CachedBody {
@@ -89,12 +101,41 @@ struct CachedBody {
 
 impl RenderCache {
     pub(crate) fn render(&mut self, source: &str, width: u16) -> std::rc::Rc<Vec<RenderedLine>> {
-        let entries = self.entries.entry(width).or_default();
+        self.cached(Content::Markdown, usize::from(width), source, || {
+            render(source, width)
+        })
+    }
+
+    /// 渲染工具详情中的脚本、参数或结果框。语法高亮较慢，不能随每帧重做。
+    pub(crate) fn tool_code_box(
+        &mut self,
+        label: &'static str,
+        syntax_tokens: &'static [&'static str],
+        text: &str,
+        width: usize,
+    ) -> std::rc::Rc<Vec<RenderedLine>> {
+        self.cached(Content::ToolBox(label, syntax_tokens), width, text, || {
+            mapped(
+                render_tool_code_box(label, syntax_tokens, text, width),
+                None,
+            )
+            .collect()
+        })
+    }
+
+    fn cached(
+        &mut self,
+        content: Content,
+        width: usize,
+        source: &str,
+        render: impl FnOnce() -> Vec<RenderedLine>,
+    ) -> std::rc::Rc<Vec<RenderedLine>> {
+        let entries = self.entries.entry((content, width)).or_default();
         if let Some(entry) = entries.get_mut(source) {
             entry.used = true;
             return entry.lines.clone();
         }
-        let lines = std::rc::Rc::new(render(source, width));
+        let lines = std::rc::Rc::new(render());
         entries.insert(
             source.to_owned(),
             CachedBody {
@@ -302,11 +343,14 @@ pub(crate) fn render(source: &str, width: u16) -> Vec<RenderedLine> {
     let options = markdown_options();
     let root = parse_document(&arena, &expanded, &options);
     let line_index = LineIndex::new(&expanded);
+    let raw_line_index = LineIndex::new(source);
     let mut lines = Renderer {
         source: &expanded,
         line_index: &line_index,
+        raw_source: source,
+        raw_line_index: &raw_line_index,
     }
-    .blocks(root, usize::from(width), None, None);
+    .blocks(root, usize::from(width), None, None, true);
     let original_offset = |offset: usize| {
         let preceding = tabs.partition_point(|(range, _)| range.start < offset);
         match preceding.checked_sub(1).and_then(|index| tabs.get(index)) {
@@ -335,9 +379,43 @@ pub(crate) fn render(source: &str, width: u16) -> Vec<RenderedLine> {
 struct Renderer<'a> {
     source: &'a str,
     line_index: &'a LineIndex,
+    raw_source: &'a str,
+    raw_line_index: &'a LineIndex,
 }
 
 impl Renderer<'_> {
+    fn raw_code_block(&self, cb: &NodeCodeBlock, sp: Sourcepos) -> Option<std::rc::Rc<str>> {
+        if self.raw_source.contains('\t') && cb.fenced && sp.start.column == 1 && sp.start.line > 0
+        {
+            let first_body = sp.start.line.saturating_add(1);
+            let end_exclusive = if cb.closed {
+                sp.end.line
+            } else {
+                self.raw_line_index.lines.len().saturating_add(1)
+            };
+            if first_body < end_exclusive {
+                let mut raw_lines = Vec::with_capacity(end_exclusive - first_body);
+                let mut all_valid = true;
+                for line_no in first_body..end_exclusive {
+                    if let Some((start, end)) = self.raw_line_index.line_bounds(line_no)
+                        && let Some(slice) = self.raw_source.get(start..end)
+                    {
+                        raw_lines.push(slice);
+                    } else {
+                        all_valid = false;
+                        break;
+                    }
+                }
+                if all_valid {
+                    let joined = raw_lines.join("\n");
+                    return (!joined.is_empty()).then(|| std::rc::Rc::from(joined));
+                }
+            }
+        }
+        let clean = cb.literal.trim_end_matches(['\r', '\n']);
+        (!clean.is_empty()).then(|| std::rc::Rc::from(clean))
+    }
+
     fn node_range(&self, sp: Sourcepos) -> Option<std::ops::Range<usize>> {
         self.line_index.range(sp)
     }
@@ -353,6 +431,7 @@ impl Renderer<'_> {
         width: usize,
         tight_item: Option<SourceElement>,
         mut pending_checkbox: Option<bool>,
+        top_level: bool,
     ) -> Vec<RenderedLine> {
         let mut lines = Vec::new();
         let mut prev_was_tight_paragraph = false;
@@ -365,6 +444,7 @@ impl Renderer<'_> {
                     if !is_tight && !lines.is_empty() && !prev_was_tight_paragraph {
                         lines.extend(mapped(vec![Line::default()], None));
                     }
+                    let start = lines.len();
                     let mut spans = Vec::new();
                     if let Some(checked) = pending_checkbox.take() {
                         spans.push(Span::styled(
@@ -379,6 +459,9 @@ impl Renderer<'_> {
                         self.node_element(ast.sourcepos)
                     };
                     lines.extend(mapped(wrap(spans, width), element));
+                    if top_level && let Some(first) = lines.get_mut(start) {
+                        first.block_start = true;
+                    }
                     prev_was_tight_paragraph = is_tight;
                 }
                 NodeValue::Heading(_) => {
@@ -389,11 +472,15 @@ impl Renderer<'_> {
                         width,
                         &tight_item,
                     );
+                    let start = lines.len();
                     let spans = self.inlines(
                         child,
                         role_style(Role::Assistant).add_modifier(Modifier::BOLD),
                     );
                     lines.extend(mapped(wrap(spans, width), self.node_element(ast.sourcepos)));
+                    if top_level && let Some(first) = lines.get_mut(start) {
+                        first.block_start = true;
+                    }
                 }
                 NodeValue::BlockQuote => {
                     self.prepare_non_paragraph_block(
@@ -403,7 +490,8 @@ impl Renderer<'_> {
                         width,
                         &tight_item,
                     );
-                    let quoted = self.blocks(child, width.saturating_sub(2), None, None);
+                    let start = lines.len();
+                    let quoted = self.blocks(child, width.saturating_sub(2), None, None, false);
                     for mut line in quoted {
                         if let Some(element) = &mut line.element {
                             element.indent = element.indent.saturating_add(2);
@@ -416,6 +504,9 @@ impl Renderer<'_> {
                             .insert(0, Span::styled("▎ ", role_style(Role::DimMeta)));
                         lines.push(line);
                     }
+                    if top_level && let Some(first) = lines.get_mut(start) {
+                        first.block_start = true;
+                    }
                 }
                 NodeValue::List(list) => {
                     self.prepare_non_paragraph_block(
@@ -425,6 +516,7 @@ impl Renderer<'_> {
                         width,
                         &tight_item,
                     );
+                    let start = lines.len();
                     lines.extend(self.list(
                         child,
                         matches!(list.list_type, ListType::Ordered),
@@ -432,6 +524,9 @@ impl Renderer<'_> {
                         list.tight,
                         width,
                     ));
+                    if top_level && let Some(first) = lines.get_mut(start) {
+                        first.block_start = true;
+                    }
                 }
                 NodeValue::CodeBlock(cb) => {
                     self.prepare_non_paragraph_block(
@@ -441,19 +536,33 @@ impl Renderer<'_> {
                         width,
                         &tight_item,
                     );
+                    let start = lines.len();
                     let language = if cb.fenced {
                         cb.info.split_whitespace().next().unwrap_or("")
                     } else {
                         ""
                     };
                     let elements = self.code_block_line_elements(cb, ast.sourcepos);
+                    let raw_code = self.raw_code_block(cb, ast.sourcepos);
+                    let has_body = raw_code.is_some();
                     lines.extend(code_block(
                         language,
                         &cb.literal,
                         width,
                         cb.closed,
                         elements,
+                        raw_code,
                     ));
+                    if top_level {
+                        let jump_idx = if has_body && start + 1 < lines.len() {
+                            start + 1
+                        } else {
+                            start
+                        };
+                        if let Some(target) = lines.get_mut(jump_idx) {
+                            target.block_start = true;
+                        }
+                    }
                 }
                 NodeValue::Table(_) => {
                     self.prepare_non_paragraph_block(
@@ -463,7 +572,11 @@ impl Renderer<'_> {
                         width,
                         &tight_item,
                     );
+                    let start = lines.len();
                     lines.extend(self.table(child, width));
+                    if top_level && let Some(first) = lines.get_mut(start) {
+                        first.block_start = true;
+                    }
                 }
                 NodeValue::HtmlBlock(html) => {
                     self.prepare_non_paragraph_block(
@@ -670,6 +783,7 @@ impl Renderer<'_> {
                 width.saturating_sub(indent),
                 tight.then(|| item_element.clone()).flatten(),
                 task_checked,
+                false,
             );
             // 无序任务项用复选框替代项目符号（两者均占两列）；有序任务项保留序号。
             let marker = if task_checked.is_some() && !ordered {
@@ -793,12 +907,136 @@ fn code_theme(colors: &crate::theme::CodeColors) -> Theme {
     }
 }
 
+const MAX_TOOL_DETAIL_LINES: usize = 200;
+
+/// 渲染带可选语法高亮的有界代码块（供工具展开详情展示脚本、参数与结果使用）；
+/// `syntax_tokens` 按顺序尝试匹配语法，找不到时以正文色纯文本渲染。
+fn render_tool_code_box(
+    label: &str,
+    syntax_tokens: &[&str],
+    text: &str,
+    width: usize,
+) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let dim = role_style(Role::DimMeta);
+    let header_text = if label.is_empty() {
+        "┌".to_owned()
+    } else {
+        format!("┌ {label}")
+    };
+    let mut title = String::new();
+    let mut used = 0usize;
+    for ch in header_text.chars() {
+        let size = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used.saturating_add(size) > width {
+            break;
+        }
+        title.push(ch);
+        used = used.saturating_add(size);
+    }
+    let mut lines = vec![Line::from(Span::styled(title, dim))];
+    let mut highlighter = syntax_tokens
+        .iter()
+        .find_map(|token| SYNTAXES.find_syntax_by_token(token))
+        .map(|syntax| HighlightLines::new(syntax, current_code_theme()));
+    let mut shown = 0usize;
+    let mut truncated = false;
+    let normalized = text.trim_end_matches(['\r', '\n']);
+    let mut emit_empty = normalized.is_empty();
+    let mut raw_lines = normalized.split('\n');
+    while let Some(raw_line) = if emit_empty {
+        emit_empty = false;
+        Some("")
+    } else if normalized.is_empty() {
+        None
+    } else {
+        raw_lines.next()
+    } {
+        if shown >= MAX_TOOL_DETAIL_LINES {
+            truncated = true;
+            break;
+        }
+        let clean = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let expanded = crate::wrapping::expand_tabs(clean);
+        let source = expanded.as_ref();
+        let raw_indent = source
+            .len()
+            .saturating_sub(source.trim_start_matches(' ').len());
+        let indent = if width >= 3 {
+            raw_indent.min(width.saturating_sub(3))
+        } else {
+            0
+        };
+        let body = source.get(indent..).unwrap_or("");
+        let available = width.saturating_sub(2).saturating_sub(indent);
+        let spans = if let Some(parser) = highlighter.as_mut() {
+            match code_spans(parser, source, indent) {
+                Ok(spans) => spans,
+                Err(_) => {
+                    highlighter = None;
+                    vec![Span::styled(body.to_owned(), role_style(Role::Assistant))]
+                }
+            }
+        } else {
+            vec![Span::styled(body.to_owned(), role_style(Role::Assistant))]
+        };
+        let wrapped = if body.is_empty() {
+            vec![Line::default()]
+        } else {
+            wrap(spans, available)
+        };
+        for (index, mut line) in wrapped.into_iter().enumerate() {
+            if shown >= MAX_TOOL_DETAIL_LINES {
+                truncated = true;
+                break;
+            }
+            if indent > 0 && !body.is_empty() {
+                line.spans.insert(
+                    0,
+                    Span::styled(" ".repeat(indent), role_style(Role::Assistant)),
+                );
+            }
+            let prefix = if index == 0 {
+                if body.is_empty() { "│" } else { "│ " }
+            } else {
+                "┆ "
+            };
+            line.spans.insert(0, Span::styled(prefix, dim));
+            lines.push(line);
+            shown += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        let notice = format!("…（仅显示前 {MAX_TOOL_DETAIL_LINES} 行）");
+        let avail = width.saturating_sub(2);
+        let mut clipped = String::new();
+        let mut used = 0usize;
+        for ch in notice.chars() {
+            let size = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used.saturating_add(size) > avail {
+                break;
+            }
+            clipped.push(ch);
+            used = used.saturating_add(size);
+        }
+        lines.push(Line::from(Span::styled(format!("┆ {clipped}"), dim)));
+    }
+    lines.push(Line::from(Span::styled("└", dim)));
+    lines
+}
+
 fn code_block(
     language: &str,
     text: &str,
     width: usize,
     closed: bool,
     elements: Vec<Option<SourceElement>>,
+    raw_code: Option<std::rc::Rc<str>>,
 ) -> Vec<RenderedLine> {
     let dim = role_style(Role::DimMeta);
     let label = if language.is_empty() {
@@ -816,7 +1054,13 @@ fn code_block(
         title.push(ch);
         used = used.saturating_add(size);
     }
-    let mut lines: Vec<_> = mapped(vec![Line::from(Span::styled(title, dim))], None).collect();
+    let mut lines = vec![RenderedLine {
+        line: Line::from(Span::styled(title, dim)),
+        element: None,
+        ending_items: Vec::new(),
+        code_block: raw_code.clone(),
+        block_start: false,
+    }];
     let language = language.to_ascii_lowercase();
     let mut highlighter = if language.is_empty() || language == "diff" {
         None
@@ -862,17 +1106,19 @@ fn code_block(
                 line,
                 element: element.clone(),
                 ending_items: Vec::new(),
+                code_block: raw_code.clone(),
+                block_start: false,
             });
         }
     }
     if closed {
-        lines.extend(mapped(
-            vec![Line::from(Span::styled(
-                if width > 0 { "└" } else { "" },
-                dim,
-            ))],
-            None,
-        ));
+        lines.push(RenderedLine {
+            line: Line::from(Span::styled(if width > 0 { "└" } else { "" }, dim)),
+            element: None,
+            ending_items: Vec::new(),
+            code_block: raw_code,
+            block_start: false,
+        });
     }
     lines
 }
@@ -1009,6 +1255,8 @@ fn table_lines(
             line: Line::from(Span::styled(border, dim)),
             element: None,
             ending_items: Vec::new(),
+            code_block: None,
+            block_start: false,
         }
     };
     let mut lines = vec![border('┌', '┬', '┐')];
@@ -1033,6 +1281,8 @@ fn table_lines(
                 line: Line::from(spans),
                 element: elements.get(index).cloned().flatten(),
                 ending_items: Vec::new(),
+                code_block: None,
+                block_start: false,
             });
         }
         if index == 0 {
